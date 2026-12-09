@@ -41,6 +41,27 @@ describe('AuthHelper', () => {
     });
   });
 
+  describe('loginWithSessionData', () => {
+    it('creates a session without going through the authenticator', async () => {
+      const authHelper = setUp();
+      const request = buildRequest('http://example.com');
+      const sessionData = fromPartial<SessionData>({
+        publicId: 'user-1',
+        username: 'alice',
+        role: 'admin',
+        displayName: 'Alice',
+        tempPassword: false,
+      });
+
+      const response = await authHelper.loginWithSessionData(request, new URL('http://example.com'), sessionData);
+
+      expect(response.headers.get('Location')).toEqual('/');
+      expect(authenticate).not.toHaveBeenCalled();
+      expect(setSessionData).toHaveBeenCalledWith('sessionData', sessionData);
+      expect(commitSession).toHaveBeenCalled();
+    });
+  });
+
   describe('logout', () => {
     it('destroys session and redirects to login page', async () => {
       const authHelper = setUp();

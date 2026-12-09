@@ -9,6 +9,13 @@ export default [
   route('/profile', './routes/profile/profile.tsx'),
   route('/settings/*', './routes/settings.tsx'),
 
+  // Passkeys / WebAuthn
+  route('/passkeys/register/options', './routes/passkeys/register-options.ts'),
+  route('/passkeys/register/verify', './routes/passkeys/register-verify.ts'),
+  route('/passkeys/login/options', './routes/passkeys/login-options.ts'),
+  route('/passkeys/login/verify', './routes/passkeys/login-verify.ts'),
+  route('/passkeys/delete', './routes/passkeys/delete-passkey.ts'),
+
   // Single server routes
   ...prefix('/server/:serverId/', [
     route('shlink-api/:method', './routes/shlink-api-rpc-proxy.ts'),

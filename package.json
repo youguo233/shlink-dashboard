@@ -44,6 +44,8 @@
     "@shlinkio/shlink-frontend-kit": "^1.6.1",
     "@shlinkio/shlink-js-sdk": "^3.2.1",
     "@shlinkio/shlink-web-component": "^0.20.0",
+    "@simplewebauthn/browser": "^14.2.0",
+    "@simplewebauthn/server": "^14.2.0",
     "argon2": "^0.45.2",
     "bottlejs": "^2.0.1",
     "express": "^5.3.0",
@@ -84,5 +86,10 @@
     "vite": "^8.4.1",
     "vitest": "^5.0.1",
     "vitest-browser-react": "^2.3.0"
+  },
+  "allowScripts": {
+    "argon2@0.45.2": true,
+    "better-sqlite3@13.2.0": true,
+    "esbuild@0.28.1": true
   }
 }

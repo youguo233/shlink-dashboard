@@ -24,6 +24,11 @@ const envVariables = z.object({
       (secrets) => secrets.split(',').map((v) => v.trim()),
     )
     .optional(),
+
+  // Passkeys / WebAuthn (required in production for passkey login)
+  SHLINK_DASHBOARD_PASSKEY_RP_ID: z.string().optional(),
+  SHLINK_DASHBOARD_PASSKEY_ORIGIN: z.string().optional(),
+  SHLINK_DASHBOARD_PASSKEY_RP_NAME: z.string().optional(),
 });
 
 export const env = envVariables.parse(process.env);

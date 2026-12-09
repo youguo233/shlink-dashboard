@@ -13,6 +13,7 @@ describe('profile', () => {
           path,
           Component: Profile,
           HydrateFallback: () => null,
+          loader: () => ({ passkeys: [] }),
         },
       ]);
 
@@ -23,11 +24,13 @@ describe('profile', () => {
       );
     };
 
-    it('renders both forms', async () => {
+    it('renders profile, password and passkeys sections', async () => {
       const screen = await setUp();
 
       await expect.element(screen.getByText('Edit profile')).toBeInTheDocument();
       await expect.element(screen.getByText('Change password')).toBeInTheDocument();
+      await expect.element(screen.getByText('Passkeys')).toBeInTheDocument();
+      await expect.element(screen.getByRole('button', { name: 'Register passkey' })).toBeInTheDocument();
     });
   });
 });

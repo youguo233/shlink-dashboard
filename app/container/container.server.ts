@@ -6,6 +6,8 @@ import { AuthHelper } from '../auth/auth-helper.server';
 import { createAuthenticator } from '../auth/auth.server';
 import { createSessionStorage } from '../auth/session.server';
 import { createEntityManager, createMigrator, createORM } from '../db/db.server';
+import { createPasskeysRepository, PasskeysRepository } from '../passkeys/PasskeysRepository.server';
+import { PasskeysService } from '../passkeys/PasskeysService.server';
 import { createServersRepository, ServersRepository } from '../servers/ServersRepository.server';
 import { ServersService } from '../servers/ServersService.server';
 import { SettingsService } from '../settings/SettingsService.server';
@@ -27,6 +29,9 @@ bottle.service(SettingsService.name, SettingsService, 'em');
 
 bottle.service(UsersService.name, UsersService, UsersRepository.name);
 bottle.serviceFactory(UsersRepository.name, createUsersRepository, 'em');
+
+bottle.service(PasskeysService.name, PasskeysService, PasskeysRepository.name, UsersService.name);
+bottle.serviceFactory(PasskeysRepository.name, createPasskeysRepository, 'em');
 
 bottle.constant('apiClientBuilder', apiClientBuilder);
 bottle.serviceFactory('sessionStorage', createSessionStorage);

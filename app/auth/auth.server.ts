@@ -25,6 +25,7 @@ function getAuthStrategies(usersService: UsersService): AuthStrategies {
       return { publicId, displayName, role, username, tempPassword };
     }),
 
+    // Passkeys are handled outside remix-auth (see PasskeysService + /passkeys/login/*).
     // TODO Add other strategies, like oAuth for SSO
   };
 }

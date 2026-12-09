@@ -19,10 +19,16 @@ export class AuthHelper {
   }
 
   async login(request: Request, url: URL): Promise<Response> {
-    const [sessionData, session] = await Promise.all([
-      this.#authenticator.authenticate(CREDENTIALS_STRATEGY, request),
-      this.sessionFromRequest(request),
-    ]);
+    const sessionData = await this.#authenticator.authenticate(CREDENTIALS_STRATEGY, request);
+    return this.loginWithSessionData(request, url, sessionData);
+  }
+
+  /**
+   * Create an authenticated session from already-verified session data (e.g. passkey login)
+   * and redirect like a normal password login.
+   */
+  async loginWithSessionData(request: Request, url: URL, sessionData: SessionData): Promise<Response> {
+    const session = await this.sessionFromRequest(request);
     session.set('sessionData', sessionData);
 
     const redirectTo = url.searchParams.get('redirect-to');

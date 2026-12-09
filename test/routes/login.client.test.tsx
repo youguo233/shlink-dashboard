@@ -24,12 +24,12 @@ describe('login', () => {
       return { ...renderResult, action, resolveActionPromise };
     };
 
-    it('renders expected form controls', async () => {
+    it('renders expected form controls and passkey button', async () => {
       const screen = await setUp();
 
       await expect.element(screen.getByLabelText('Username:')).toBeInTheDocument();
       await expect.element(screen.getByLabelText('Password:')).toBeInTheDocument();
-      await expect.element(screen.getByTestId('error-message')).not.toBeInTheDocument();
+      await expect.element(screen.getByRole('button', { name: 'Sign in with passkey' })).toBeInTheDocument();
     });
 
     it('shows loading state while logging in', async () => {

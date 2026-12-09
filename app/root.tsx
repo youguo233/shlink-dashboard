@@ -21,7 +21,7 @@ export async function loader(
   authHelper: AuthHelper = serverContainer[AuthHelper.name],
 ) {
   const { pathname } = url;
-  const isPublicRoute = ['/login', '/logout'].includes(pathname);
+  const isPublicRoute = pathname === '/login' || pathname === '/logout' || pathname.startsWith('/passkeys/login/');
   const sessionData = await (isPublicRoute
     ? authHelper.getSession(request, url)
     : // For non-public routes, redirect to login route
