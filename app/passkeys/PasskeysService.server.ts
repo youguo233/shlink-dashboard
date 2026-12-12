@@ -112,7 +112,7 @@ export class PasskeysService {
       expectedChallenge,
       expectedOrigin: origin,
       expectedRPID: rpID,
-      requireUserVerification: true,
+      requireUserVerification: false,
     });
 
     if (!verification.verified || !verification.registrationInfo) {
@@ -157,7 +157,7 @@ export class PasskeysService {
       expectedChallenge,
       expectedOrigin: origin,
       expectedRPID: rpID,
-      requireUserVerification: true,
+      requireUserVerification: false,
       credential: {
         id: credential.credentialId,
         publicKey: isoBase64URL.toBuffer(credential.publicKey),

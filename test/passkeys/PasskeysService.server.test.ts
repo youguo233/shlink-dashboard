@@ -116,6 +116,9 @@ describe('PasskeysService', () => {
         name: 'My key',
       }),
     );
+    expect(verifyRegistrationResponse).toHaveBeenCalledWith(
+      expect.objectContaining({ requireUserVerification: false }),
+    );
   });
 
   it('throws when registration verification fails', async () => {
@@ -131,6 +134,9 @@ describe('PasskeysService', () => {
     const options = await setUp().generateAuthenticationOptions();
     expect(options.challenge).toEqual('auth-challenge');
     expect(generateAuthenticationOptions).toHaveBeenCalledWith(expect.objectContaining({ rpID: 'localhost' }));
+    expect(generateAuthenticationOptions).toHaveBeenCalledWith(
+      expect.objectContaining({ userVerification: 'preferred' }),
+    );
   });
 
   it('verifies authentication and returns session data', async () => {
@@ -164,6 +170,9 @@ describe('PasskeysService', () => {
     });
     expect(credential.counter).toEqual(2);
     expect(flush).toHaveBeenCalled();
+    expect(verifyAuthenticationResponse).toHaveBeenCalledWith(
+      expect.objectContaining({ requireUserVerification: false }),
+    );
   });
 
   it('throws when passkey is unknown during authentication', async () => {
