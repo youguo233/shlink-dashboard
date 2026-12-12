@@ -34,6 +34,7 @@ describe('PasskeysService', () => {
   const deleteByPublicIdForUser = vi.fn();
   const flush = vi.fn();
   const getUserById = vi.fn();
+  const findUserByUsername = vi.fn();
 
   const passkeysRepository = fromPartial<PasskeysRepository>({
     findByUserPublicId,
@@ -42,7 +43,7 @@ describe('PasskeysService', () => {
     deleteByPublicIdForUser,
     flush,
   });
-  const usersService = fromPartial<UsersService>({ getUserById });
+  const usersService = fromPartial<UsersService>({ getUserById, findUserByUsername });
   const setUp = () => new PasskeysService(passkeysRepository, usersService);
 
   beforeEach(() => {
@@ -181,5 +182,42 @@ describe('PasskeysService', () => {
   it('throws when deleting a missing credential', async () => {
     deleteByPublicIdForUser.mockResolvedValue(0);
     await expect(setUp().deleteCredential('user-1', 'pk-missing')).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  describe('isPasswordLoginDisabledForUsername', () => {
+    it('is true for admin when admin has at least one passkey', async () => {
+      findUserByUsername.mockResolvedValueOnce({ publicId: 'admin-1', username: 'admin' });
+      findByUserPublicId.mockResolvedValueOnce([{ publicId: 'pk-1' }]);
+
+      await expect(setUp().isPasswordLoginDisabledForUsername('admin')).resolves.toBe(true);
+      expect(findUserByUsername).toHaveBeenCalledWith('admin');
+      expect(findByUserPublicId).toHaveBeenCalledWith('admin-1');
+    });
+
+    it('is false for admin when admin has no passkeys', async () => {
+      findUserByUsername.mockResolvedValueOnce({ publicId: 'admin-1', username: 'admin' });
+      findByUserPublicId.mockResolvedValueOnce([]);
+
+      await expect(setUp().isPasswordLoginDisabledForUsername('admin')).resolves.toBe(false);
+    });
+
+    it('is false when admin does not exist', async () => {
+      findUserByUsername.mockResolvedValueOnce(null);
+
+      await expect(setUp().isPasswordLoginDisabledForUsername('admin')).resolves.toBe(false);
+      expect(findByUserPublicId).not.toHaveBeenCalled();
+    });
+
+    it('is false for other users even if they have passkeys', async () => {
+      await expect(setUp().isPasswordLoginDisabledForUsername('yu')).resolves.toBe(false);
+      expect(findUserByUsername).not.toHaveBeenCalled();
+    });
+
+    it('is false when a case-insensitive lookup resolves to a differently-cased username', async () => {
+      findUserByUsername.mockResolvedValueOnce({ publicId: 'admin-2', username: 'Admin' });
+
+      await expect(setUp().isPasswordLoginDisabledForUsername('Admin')).resolves.toBe(false);
+      expect(findByUserPublicId).not.toHaveBeenCalled();
+    });
   });
 });

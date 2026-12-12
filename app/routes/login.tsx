@@ -6,6 +6,7 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from 'react-router';
 import { redirect, useFetcher, useLoaderData } from 'react-router';
 import { AuthHelper } from '../auth/auth-helper.server';
 import { CenteredContentLayout } from '../common/CenteredContentLayout';
+import { PasskeysService } from '../passkeys/PasskeysService.server';
 import { serverContainer } from '../container/container.server';
 import {
   TurnstileService,
@@ -47,10 +48,22 @@ export async function action(
   { request, url }: ActionFunctionArgs,
   authHelper: AuthHelper = serverContainer[AuthHelper.name],
   turnstileService: TurnstileService = serverContainer[TurnstileService.name],
+  passkeysService: PasskeysService = serverContainer[PasskeysService.name],
 ) {
   try {
     // Clone so Turnstile can read the form without consuming the body used by remix-auth
     const formData = await request.clone().formData();
+
+    // The "admin" account may only sign in with a passkey once it has one registered.
+    // Reject before any password verification happens.
+    const username = formData.get('username');
+    if (typeof username === 'string' && (await passkeysService.isPasswordLoginDisabledForUsername(username))) {
+      return {
+        error: 'passkey-required' as const,
+        message: 'This account can only sign in with a passkey. Please use "Sign in with passkey".',
+      };
+    }
+
     const token = formData.get('cf-turnstile-response');
     const remoteIp =
       request.headers.get('cf-connecting-ip') ??
@@ -199,6 +212,13 @@ export default function Login() {
           {fetcher.data && 'error' in fetcher.data && fetcher.data.error === true && (
             <div className="text-danger" data-testid="error-message">
               Username or password are incorrect
+            </div>
+          )}
+          {fetcher.data && 'error' in fetcher.data && fetcher.data.error === 'passkey-required' && (
+            <div className="text-danger" data-testid="passkey-required-error">
+              {'message' in fetcher.data && fetcher.data.message
+                ? fetcher.data.message
+                : 'This account can only sign in with a passkey.'}
             </div>
           )}
           {fetcher.data && 'error' in fetcher.data && fetcher.data.error === 'captcha' && (

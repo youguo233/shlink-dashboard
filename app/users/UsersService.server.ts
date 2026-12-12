@@ -50,6 +50,14 @@ export class UsersService {
     return user;
   }
 
+  /**
+   * Look a user up by username without checking any password.
+   * Returns null when no user has that username.
+   */
+  async findUserByUsername(username: string): Promise<User | null> {
+    return this.#usersRepository.findOne({ username });
+  }
+
   async getUserById(publicId: string): Promise<User> {
     const user = await this.#usersRepository.findOne({ publicId });
     if (!user) {

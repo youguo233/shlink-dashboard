@@ -17,6 +17,9 @@ import { NotFoundError } from '../validation/NotFoundError.server';
 import { getPasskeyConfig } from './passkey-config.server';
 import type { PasskeysRepository } from './PasskeysRepository.server';
 
+/** The only account that is restricted to passkey login once it has a passkey registered. */
+export const PASSKEY_ONLY_USERNAME = 'admin';
+
 export type PasskeyListItem = Pick<
   PlainWebAuthnCredential,
   'publicId' | 'name' | 'createdAt' | 'lastUsedAt' | 'transports'
@@ -50,6 +53,26 @@ export class PasskeysService {
   async listForUser(userPublicId: string): Promise<PasskeyListItem[]> {
     const credentials = await this.#passkeysRepository.findByUserPublicId(userPublicId);
     return credentials.map(toListItem);
+  }
+
+  /**
+   * Whether password login must be refused for this username because the account may only sign in with a passkey.
+   * Only the account whose stored username is exactly "admin" is affected, and only while it has at least one passkey.
+   * The password is never checked here.
+   */
+  async isPasswordLoginDisabledForUsername(username: string): Promise<boolean> {
+    // Cheap pre-filter; the stored username is checked exactly below in case the DB collation is case-insensitive
+    if (username.toLowerCase() !== PASSKEY_ONLY_USERNAME) {
+      return false;
+    }
+
+    const user = await this.#usersService.findUserByUsername(username);
+    if (!user || user.username !== PASSKEY_ONLY_USERNAME) {
+      return false;
+    }
+
+    const credentials = await this.#passkeysRepository.findByUserPublicId(user.publicId);
+    return credentials.length > 0;
   }
 
   async generateRegistrationOptionsForUser(userPublicId: string) {
