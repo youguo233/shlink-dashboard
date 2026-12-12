@@ -12,6 +12,7 @@ import { createServersRepository, ServersRepository } from '../servers/ServersRe
 import { ServersService } from '../servers/ServersService.server';
 import { SettingsService } from '../settings/SettingsService.server';
 import { TagsService } from '../tags/TagsService.server';
+import { TurnstileService } from '../turnstile/TurnstileService.server';
 import { createUsersRepository, UsersRepository } from '../users/UsersRepository.server';
 import { UsersService } from '../users/UsersService.server';
 
@@ -26,6 +27,7 @@ bottle.serviceFactory(ServersRepository.name, createServersRepository, 'em');
 
 bottle.service(TagsService.name, TagsService, 'em', ServersService.name);
 bottle.service(SettingsService.name, SettingsService, 'em');
+bottle.service(TurnstileService.name, TurnstileService, 'em');
 
 bottle.service(UsersService.name, UsersService, UsersRepository.name);
 bottle.serviceFactory(UsersRepository.name, createUsersRepository, 'em');

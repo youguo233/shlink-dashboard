@@ -38,6 +38,14 @@ export default [
     ]),
   ),
 
+  // Security (admin)
+  layout(
+    'routes/security/manage-security.tsx',
+    prefix('/manage-security', [
+      route('turnstile', './routes/security/turnstile-settings.tsx'),
+    ]),
+  ),
+
   // Server management
   layout(
     './routes/servers/manage-servers.tsx',

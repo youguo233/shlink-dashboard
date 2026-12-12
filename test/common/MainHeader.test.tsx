@@ -40,21 +40,24 @@ describe('<MainHeader />', () => {
     {
       sessionData: fromPartial<SessionData>({ role: 'admin' }),
       shouldShowUsersMenu: true,
+      shouldShowSecurityMenu: true,
       shouldShowManageServers: true,
     },
     {
       sessionData: fromPartial<SessionData>({ role: 'advanced-user' }),
       shouldShowUsersMenu: false,
+      shouldShowSecurityMenu: false,
       shouldShowManageServers: true,
     },
     {
       sessionData: fromPartial<SessionData>({ role: 'managed-user' }),
       shouldShowUsersMenu: false,
+      shouldShowSecurityMenu: false,
       shouldShowManageServers: false,
     },
   ])(
     'shows expected options depending on the user role',
-    async ({ sessionData, shouldShowUsersMenu, shouldShowManageServers }) => {
+    async ({ sessionData, shouldShowUsersMenu, shouldShowSecurityMenu, shouldShowManageServers }) => {
       const { user, ...screen } = await setUp({ ...sessionData, displayName: 'Foo' });
 
       // Open menu
@@ -64,6 +67,12 @@ describe('<MainHeader />', () => {
         await expect.element(screen.getByText('Manage users')).toBeInTheDocument();
       } else {
         await expect.element(screen.getByText('Manage users')).not.toBeInTheDocument();
+      }
+
+      if (shouldShowSecurityMenu) {
+        await expect.element(screen.getByText('Security')).toBeInTheDocument();
+      } else {
+        await expect.element(screen.getByText('Security')).not.toBeInTheDocument();
       }
 
       if (shouldShowManageServers) {

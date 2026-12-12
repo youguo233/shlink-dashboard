@@ -1,62 +1,95 @@
 import { fromPartial } from '@total-typescript/shoehorn';
 import type { AuthHelper } from '../../app/auth/auth-helper.server';
 import { action, loader } from '../../app/routes/login';
+import type { TurnstileService } from '../../app/turnstile/TurnstileService.server';
+import { TurnstileVerificationError } from '../../app/turnstile/TurnstileService.server';
 
 describe('login', () => {
   const login = vi.fn().mockResolvedValue(fromPartial({}));
   const isAuthenticated = vi.fn().mockResolvedValue(undefined);
   const authHelper = fromPartial<AuthHelper>({ login, isAuthenticated });
 
+  const getPublicConfig = vi.fn().mockResolvedValue({ required: false });
+  const verifyPasswordLoginToken = vi.fn().mockResolvedValue(undefined);
+  const turnstileService = fromPartial<TurnstileService>({ getPublicConfig, verifyPasswordLoginToken });
+
+  const formRequest = (fields: Record<string, string> = {}) => {
+    const formData = new FormData();
+    formData.set('username', fields.username ?? 'admin');
+    formData.set('password', fields.password ?? 'secret');
+    if (fields['cf-turnstile-response']) {
+      formData.set('cf-turnstile-response', fields['cf-turnstile-response']);
+    }
+    return new Request('https://example.com/login', { method: 'POST', body: formData });
+  };
+
   describe('action', () => {
-    it('authenticates user', () => {
-      const request = fromPartial<Request>({});
+    it('authenticates user when captcha is not required', async () => {
+      const request = formRequest();
       const url = new URL('https://example.com');
 
-      action(fromPartial({ request, url }), authHelper);
+      await action(fromPartial({ request, url }), authHelper, turnstileService);
 
+      expect(verifyPasswordLoginToken).toHaveBeenCalled();
       expect(login).toHaveBeenCalledWith(request, url);
     });
 
     it.each([{ message: 'Incorrect password' }, { message: 'User not found' }])(
       'returns json response when credentials are incorrect',
       async ({ message }) => {
-        login.mockRejectedValue(new Error(message));
+        login.mockRejectedValueOnce(new Error(message));
 
-        const request = fromPartial<Request>({});
+        const request = formRequest();
         const url = new URL('https://example.com');
-        const response = await action(fromPartial({ request, url }), authHelper);
+        const response = await action(fromPartial({ request, url }), authHelper, turnstileService);
 
         expect(response).toEqual({ error: true });
       },
     );
 
+    it('returns captcha error when Turnstile verification fails', async () => {
+      verifyPasswordLoginToken.mockRejectedValueOnce(
+        new TurnstileVerificationError('Captcha verification is required.'),
+      );
+
+      const request = formRequest();
+      const url = new URL('https://example.com');
+      const response = await action(fromPartial({ request, url }), authHelper, turnstileService);
+
+      expect(response).toEqual({ error: 'captcha', message: 'Captcha verification is required.' });
+      expect(login).not.toHaveBeenCalled();
+    });
+
     it('re-throws unknown errors', async () => {
       const e = new Error('Unknown error');
-      const request = fromPartial<Request>({});
+      login.mockRejectedValueOnce(e);
 
-      login.mockRejectedValue(e);
+      const request = formRequest();
 
-      await expect(() => action(fromPartial({ request }), authHelper)).rejects.toEqual(e);
+      await expect(() => action(fromPartial({ request, url: new URL('https://example.com') }), authHelper, turnstileService)).rejects.toEqual(
+        e,
+      );
     });
   });
 
   describe('loader', () => {
     it('redirects if user is authenticated', async () => {
-      isAuthenticated.mockResolvedValue(true);
+      isAuthenticated.mockResolvedValueOnce(true);
 
       const request = fromPartial<Request>({});
-      const response = await loader(fromPartial({ request }), authHelper);
+      const response = await loader(fromPartial({ request, url: new URL('https://example.com') }), authHelper, turnstileService);
 
       expect(response).instanceof(Response);
     });
 
-    it('returns empty if user is not authenticated', async () => {
-      isAuthenticated.mockResolvedValue(false);
+    it('returns turnstile config if user is not authenticated', async () => {
+      isAuthenticated.mockResolvedValueOnce(false);
+      getPublicConfig.mockResolvedValueOnce({ required: false });
 
       const request = fromPartial<Request>({});
-      const response = await loader(fromPartial({ request }), authHelper);
+      const response = await loader(fromPartial({ request, url: new URL('https://example.com') }), authHelper, turnstileService);
 
-      expect(response).toEqual({});
+      expect(response).toEqual({ turnstile: { required: false } });
     });
   });
 });

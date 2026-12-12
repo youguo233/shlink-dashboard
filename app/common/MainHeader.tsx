@@ -2,6 +2,7 @@ import {
   faArrowRightFromBracket as faLogout,
   faCogs,
   faServer,
+  faShieldHalved,
   faUser,
   faUsers,
 } from '@fortawesome/free-solid-svg-icons';
@@ -23,14 +24,24 @@ const NavBarMenuItems: FC = () => {
   return (
     <>
       {session.role === 'admin' && (
-        <NavBar.MenuItem
-          to="/manage-users/1"
-          active={pathname.startsWith('/manage-users')}
-          className="flex items-center gap-1.5"
-        >
-          <FontAwesomeIcon icon={faUsers} />
-          <span className="whitespace-nowrap">Manage users</span>
-        </NavBar.MenuItem>
+        <>
+          <NavBar.MenuItem
+            to="/manage-users/1"
+            active={pathname.startsWith('/manage-users')}
+            className="flex items-center gap-1.5"
+          >
+            <FontAwesomeIcon icon={faUsers} />
+            <span className="whitespace-nowrap">Manage users</span>
+          </NavBar.MenuItem>
+          <NavBar.MenuItem
+            to="/manage-security/turnstile"
+            active={pathname.startsWith('/manage-security')}
+            className="flex items-center gap-1.5"
+          >
+            <FontAwesomeIcon icon={faShieldHalved} />
+            <span className="whitespace-nowrap">Security</span>
+          </NavBar.MenuItem>
+        </>
       )}
       <NavBar.Dropdown
         buttonContent={
