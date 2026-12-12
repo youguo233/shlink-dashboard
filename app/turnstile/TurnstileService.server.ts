@@ -35,7 +35,7 @@ export class TurnstileService {
   }
 
   async getOrCreateSettings(): Promise<TurnstileSettings> {
-    let settings = await this.#em.findOne(TurnstileSettings, {});
+    let settings = await this.#em.findOne(TurnstileSettings, { id: '1' });
     if (!settings) {
       settings = this.#em.create(TurnstileSettings, {
         enabled: false,
