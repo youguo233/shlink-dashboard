@@ -7,12 +7,12 @@ import { ShlinkApiProxyClient } from '../api/ShlinkApiProxyClient.client';
 import { AuthHelper } from '../auth/auth-helper.server';
 import { ShlinkVersionsContainer } from '../common/ShlinkVersionsContainer';
 import { serverContainer } from '../container/container.server';
-import type { PendingCreatePasswordConfig } from '../link-passwords/LinkPasswordIntegrations.client';
+import type { PendingCreatePasswordConfig } from '../link-passwords/LinkPasswordIntegrations';
 import {
   DEFAULT_PENDING_CONFIG,
   LinkPasswordIntegrations,
   saveShortCodePassword,
-} from '../link-passwords/LinkPasswordIntegrations.client';
+} from '../link-passwords/LinkPasswordIntegrations';
 import { SettingsService } from '../settings/SettingsService.server';
 import { TagsService } from '../tags/TagsService.server';
 import { TagsStorage } from '../tags/TagsStorage.client';
