@@ -10,6 +10,7 @@ import type { GateDataStore, TurnstileConfig } from '../../gate/db';
 import { createGateHandler, isBrowserRequest, sanitizeReturnTo } from '../../gate/index';
 import { hashLinkPassword, signChallengeToken, verifyLinkPassword } from '../../gate/password';
 import { MemoryRiskStore } from '../../gate/risk';
+import { MemoryCaptchaUnlocks } from './memory-unlocks';
 
 describe('gate/password', () => {
   it('hashes with random salt and verifies securely', () => {
@@ -110,6 +111,7 @@ describe('gate HTTP handler end-to-end', () => {
   let lastUpstreamHeaders: http.IncomingHttpHeaders = {};
   let turnstileConfig: TurnstileConfig = { enabled: false, siteKey: '', secretKey: '' };
 
+  const unlocks = new MemoryCaptchaUnlocks();
   const risk = new MemoryRiskStore({
     perLinkMaxFails: 3,
     perLinkWindowMs: 60_000,
@@ -174,7 +176,11 @@ describe('gate HTTP handler end-to-end', () => {
     clearLinkFailures: (ip, sc) => risk.clearLinkFailures(ip, sc),
     unlockIp: (ip) => risk.unlockIp(ip),
     async isRiskBypassed() { return false; },
-    async grantTempWhitelist() {},
+    grantTempWhitelist: (ip, sc, ttl, now, remaining) => unlocks.grant(ip, sc, ttl, now, remaining),
+    getActiveCaptchaUnlock: (ip, sc, now) => unlocks.getActive(ip, sc, now),
+    consumeCaptchaUnlockAttempt: (ip, sc, now) => unlocks.consume(ip, sc, now),
+    relockAfterUnlockExhausted: (ip, sc, now) => risk.relockAfterUnlockExhausted(ip, sc, now),
+    async pruneExpiredGateRows() {},
     async close() {},
   };
 
@@ -427,6 +433,7 @@ describe('gate per-redirect-rule passwords', () => {
   const rule2Hash = hashLinkPassword('pass-rule-2');
   const linkDefaultHash = hashLinkPassword('pass-link-default');
 
+  const unlocks = new MemoryCaptchaUnlocks();
   const risk = new MemoryRiskStore({
     perLinkMaxFails: 10,
     perLinkWindowMs: 60_000,
@@ -525,7 +532,11 @@ describe('gate per-redirect-rule passwords', () => {
     clearLinkFailures: (ip, sc) => risk.clearLinkFailures(ip, sc),
     unlockIp: (ip) => risk.unlockIp(ip),
     async isRiskBypassed() { return false; },
-    async grantTempWhitelist() {},
+    grantTempWhitelist: (ip, sc, ttl, now, remaining) => unlocks.grant(ip, sc, ttl, now, remaining),
+    getActiveCaptchaUnlock: (ip, sc, now) => unlocks.getActive(ip, sc, now),
+    consumeCaptchaUnlockAttempt: (ip, sc, now) => unlocks.consume(ip, sc, now),
+    relockAfterUnlockExhausted: (ip, sc, now) => risk.relockAfterUnlockExhausted(ip, sc, now),
+    async pruneExpiredGateRows() {},
     async close() {},
   };
 
@@ -633,5 +644,188 @@ describe('gate per-redirect-rule passwords', () => {
     expect(fallbackNoPwd.status).toBe(401);
     const fallbackOk = await fetch(`${gateUrl}/multi-with-default?v=99&pwd=pass-link-default`, { redirect: 'manual' });
     expect(fallbackOk.status).toBe(302);
+  });
+});
+
+describe('CAPTCHA unlock attempt budget', () => {
+  let upstreamServer: http.Server;
+  let gateServer: http.Server;
+  let gateUrl = '';
+  const passwordHash = hashLinkPassword('right-pass');
+  const unlocks = new MemoryCaptchaUnlocks();
+  const risk = new MemoryRiskStore({
+    perLinkMaxFails: 3,
+    globalIpMaxFails: 50,
+    lockDurationMs: 60_000,
+    linkGlobalMaxFails: 100,
+  });
+
+  const store: GateDataStore = {
+    async getActiveRule(shortCode) {
+      if (shortCode !== 'budget-link') return null;
+      return {
+        shortCode,
+        enabled: true,
+        passwordHash,
+        mode: 'always',
+        conditionSource: 'none',
+        matchLogic: 'all',
+        conditions: [],
+        shlinkRulePriority: null,
+        hint: '',
+      };
+    },
+    async getTurnstileConfig() {
+      return { enabled: true, siteKey: 'site', secretKey: 'secret' };
+    },
+    async getShlinkRedirectRules() {
+      return [];
+    },
+    checkLock: (ip, sc, now) => risk.checkLock(ip, sc, now),
+    recordFailure: (ip, sc, now) => risk.recordFailure(ip, sc, now),
+    clearLinkFailures: (ip, sc) => risk.clearLinkFailures(ip, sc),
+    unlockIp: (ip) => risk.unlockIp(ip),
+    grantTempWhitelist: (ip, sc, ttl, now, remaining) => unlocks.grant(ip, sc, ttl, now, remaining),
+    getActiveCaptchaUnlock: (ip, sc, now) => unlocks.getActive(ip, sc, now),
+    consumeCaptchaUnlockAttempt: (ip, sc, now) => unlocks.consume(ip, sc, now),
+    relockAfterUnlockExhausted: (ip, sc, now) => risk.relockAfterUnlockExhausted(ip, sc, now),
+    async pruneExpiredGateRows() {},
+    async isRiskBypassed() {
+      return false;
+    },
+    async close() {},
+  };
+
+  beforeAll(async () => {
+    upstreamServer = http.createServer((_req, res) => {
+      res.writeHead(302, { Location: 'https://target.example.com/dest' });
+      res.end();
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+    const up = upstreamServer.address();
+    const upstreamPort = typeof up === 'object' && up ? up.port : 0;
+    const handler = createGateHandler({
+      store,
+      upstreamUrl: 'http://127.0.0.1:' + upstreamPort,
+      challengeSecret: 'budget-secret',
+      verifyTurnstile: async (_s, token) => token === 'ok-token',
+    });
+    gateServer = http.createServer((req, res) => {
+      void handler(req, res);
+    });
+    await new Promise<void>((r) => gateServer.listen(0, '127.0.0.1', r));
+    const ga = gateServer.address();
+    gateUrl = 'http://127.0.0.1:' + (typeof ga === 'object' && ga ? ga.port : 0);
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((r) => gateServer.close(() => r()));
+    await new Promise<void>((r) => upstreamServer.close(() => r()));
+  });
+
+  async function lockIp(ip: string) {
+    for (let i = 0; i < 3; i++) {
+      await fetch(gateUrl + '/budget-link?pwd=bad', {
+        headers: { 'X-Real-IP': ip, Accept: 'application/json' },
+      });
+    }
+    const locked = await fetch(gateUrl + '/budget-link', {
+      headers: { 'X-Real-IP': ip, Accept: 'application/json' },
+    });
+    expect(locked.status).toBe(429);
+  }
+
+  async function solveCaptcha(ip: string) {
+    const unlock = await fetch(gateUrl + '/__gate/unlock', {
+      method: 'POST',
+      headers: { 'X-Real-IP': ip, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'return_to=%2Fbudget-link&short_code=budget-link&cf-turnstile-response=ok-token',
+      redirect: 'manual',
+    });
+    expect(unlock.status).toBe(303);
+    return (unlock.headers.get('set-cookie') ?? '').split(';')[0];
+  }
+
+  it('allows at most 3 wrong passwords after one CAPTCHA, then 429 even if the clearance cookie is replayed', async () => {
+    const ip = '198.51.100.10';
+    await lockIp(ip);
+    const cookie = await solveCaptcha(ip);
+    expect(cookie).toContain('shlink_gate_clearance=');
+    const active = await unlocks.getActive(ip, 'budget-link');
+    expect(active?.remainingAttempts).toBe(3);
+
+    const first = await fetch(gateUrl + '/budget-link?pwd=wrong-1', {
+      headers: { 'X-Real-IP': ip, Accept: 'application/json', Cookie: cookie },
+    });
+    expect(first.status).toBe(401);
+    expect((await unlocks.getActive(ip, 'budget-link'))?.remainingAttempts).toBe(2);
+
+    const second = await fetch(gateUrl + '/budget-link?pwd=wrong-2', {
+      headers: { 'X-Real-IP': ip, Accept: 'application/json', Cookie: cookie },
+    });
+    expect(second.status).toBe(401);
+
+    const third = await fetch(gateUrl + '/budget-link?pwd=wrong-3', {
+      headers: { 'X-Real-IP': ip, Accept: 'application/json', Cookie: cookie },
+    });
+    expect(third.status).toBe(429);
+    expect(third.headers.get('set-cookie') ?? '').toContain('Max-Age=0');
+    expect(await unlocks.getActive(ip, 'budget-link')).toBeNull();
+
+    const replay = await fetch(gateUrl + '/budget-link?pwd=wrong-4', {
+      headers: { 'X-Real-IP': ip, Accept: 'application/json', Cookie: cookie },
+    });
+    expect(replay.status).toBe(429);
+  });
+
+  it('accepts the correct password within the 3 attempts and issues shlink_gate_access', async () => {
+    const ip = '198.51.100.11';
+    await lockIp(ip);
+    const cookie = await solveCaptcha(ip);
+    const wrong = await fetch(gateUrl + '/budget-link?pwd=nope', {
+      headers: { 'X-Real-IP': ip, Accept: 'application/json', Cookie: cookie },
+    });
+    expect(wrong.status).toBe(401);
+
+    const ok = await fetch(gateUrl + '/budget-link?pwd=right-pass', {
+      headers: { 'X-Real-IP': ip, Cookie: cookie },
+      redirect: 'manual',
+    });
+    expect(ok.status).toBe(302);
+    expect(ok.headers.get('set-cookie') ?? '').toContain('shlink_gate_access=');
+  });
+
+  it('does not let concurrent wrong passwords exceed the 3-attempt cap', async () => {
+    const ip = '198.51.100.12';
+    await lockIp(ip);
+    const cookie = await solveCaptcha(ip);
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        fetch(gateUrl + '/budget-link?pwd=race-' + i, {
+          headers: { 'X-Real-IP': ip, Accept: 'application/json', Cookie: cookie },
+        }),
+      ),
+    );
+    const statuses = results.map((r) => r.status);
+    const rejected = statuses.filter((s) => s === 401).length;
+    expect(rejected).toBeLessThanOrEqual(2);
+    expect(statuses.filter((s) => s === 429).length).toBeGreaterThanOrEqual(6);
+    expect(await unlocks.getActive(ip, 'budget-link')).toBeNull();
+
+    const replay = await fetch(gateUrl + '/budget-link?pwd=after-race', {
+      headers: { 'X-Real-IP': ip, Accept: 'application/json', Cookie: cookie },
+    });
+    expect(replay.status).toBe(429);
+  });
+
+  it('does not let a clearance cookie alone bypass a lockout', async () => {
+    const ip = '198.51.100.13';
+    await lockIp(ip);
+    const cookie = await solveCaptcha(ip);
+    unlocks.rows.clear();
+    const replay = await fetch(gateUrl + '/budget-link', {
+      headers: { 'X-Real-IP': ip, Accept: 'application/json', Cookie: cookie },
+    });
+    expect(replay.status).toBe(429);
   });
 });

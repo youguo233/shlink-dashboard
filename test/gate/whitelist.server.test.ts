@@ -6,8 +6,8 @@ import { bypassTokenMatches, hashBypassToken } from '../../gate/db';
 import { createGateHandler } from '../../gate/index';
 import { hashLinkPassword } from '../../gate/password';
 import { MemoryRiskStore } from '../../gate/risk';
+import { MemoryCaptchaUnlocks } from './memory-unlocks';
 
-type TempEntry = { ip: string; shortCode: string | null; expiresAt: number };
 
 describe('CAPTCHA temp IP whitelist and admin risk whitelist', () => {
   let upstreamServer: http.Server;
@@ -17,7 +17,7 @@ describe('CAPTCHA temp IP whitelist and admin risk whitelist', () => {
   const bypassToken = 'backend-bypass-token-value';
   const cidrs = ['203.0.113.0/24'];
   const tokenHashes = [hashBypassToken(bypassToken)];
-  const temps: TempEntry[] = [];
+  const unlocks = new MemoryCaptchaUnlocks();
 
   const risk = new MemoryRiskStore({
     perLinkMaxFails: 3,
@@ -51,21 +51,12 @@ describe('CAPTCHA temp IP whitelist and admin risk whitelist', () => {
     recordFailure: (ip, sc, now) => risk.recordFailure(ip, sc, now),
     clearLinkFailures: (ip, sc) => risk.clearLinkFailures(ip, sc),
     unlockIp: (ip) => risk.unlockIp(ip),
-    async grantTempWhitelist(clientIp, shortCode, ttlMs, now = new Date()) {
-      temps.push({ ip: clientIp, shortCode, expiresAt: now.getTime() + ttlMs });
-    },
+    grantTempWhitelist: (ip, sc, ttl, now, remaining) => unlocks.grant(ip, sc, ttl, now, remaining),
+    getActiveCaptchaUnlock: (ip, sc, now) => unlocks.getActive(ip, sc, now),
+    consumeCaptchaUnlockAttempt: (ip, sc, now) => unlocks.consume(ip, sc, now),
+    relockAfterUnlockExhausted: (ip, sc, now) => risk.relockAfterUnlockExhausted(ip, sc, now),
+    async pruneExpiredGateRows() {},
     async isRiskBypassed(clientIp, shortCode, token) {
-      const now = Date.now();
-      if (
-        temps.some(
-          (t) =>
-            t.ip === clientIp &&
-            t.expiresAt > now &&
-            (t.shortCode === null || t.shortCode === shortCode),
-        )
-      ) {
-        return true;
-      }
       if (cidrs.some((cidr) => matchIpPattern(clientIp, cidr))) return true;
       if (token && tokenHashes.some((h) => bypassTokenMatches(token, h))) return true;
       return false;

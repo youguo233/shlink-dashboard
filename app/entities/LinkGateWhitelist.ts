@@ -43,6 +43,8 @@ export class LinkGateTempWhitelist extends BaseEntity {
   shortCode!: string | null;
   expiresAt!: Date;
   createdAt!: Date;
+  remainingAttempts!: number;
+  unlockId!: string | null;
 }
 
 export const LinkGateTempWhitelistSchema = new EntitySchema({
@@ -55,5 +57,7 @@ export const LinkGateTempWhitelistSchema = new EntitySchema({
     shortCode: { type: 'string', name: 'short_code', length: 255, nullable: true },
     expiresAt: { name: 'expires_at', type: 'datetime' },
     createdAt: { name: 'created_at', type: 'datetime', onCreate: () => new Date() },
+    remainingAttempts: { name: 'remaining_attempts', type: 'integer', default: 3 },
+    unlockId: { name: 'unlock_id', type: 'string', length: 64, nullable: true },
   },
 });

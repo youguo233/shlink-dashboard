@@ -4,6 +4,7 @@ import type { GateDataStore, TurnstileConfig } from '../../gate/db';
 import { createGateHandler } from '../../gate/index';
 import { hashLinkPassword } from '../../gate/password';
 import { LINK_GLOBAL_CLIENT_IP, MemoryRiskStore } from '../../gate/risk';
+import { MemoryCaptchaUnlocks } from './memory-unlocks';
 
 describe('distributed short-link brute-force protection', () => {
   let upstreamServer: http.Server;
@@ -12,6 +13,7 @@ describe('distributed short-link brute-force protection', () => {
   const secretHash = hashLinkPassword('right-pass');
   const turnstileConfig: TurnstileConfig = { enabled: true, siteKey: 'site-dist', secretKey: 'sec-dist' };
 
+  const unlocks = new MemoryCaptchaUnlocks();
   const risk = new MemoryRiskStore({
     perLinkMaxFails: 5,
     perLinkWindowMs: 60_000,
@@ -50,7 +52,11 @@ describe('distributed short-link brute-force protection', () => {
     clearLinkFailures: (ip, sc) => risk.clearLinkFailures(ip, sc),
     unlockIp: (ip) => risk.unlockIp(ip),
     async isRiskBypassed() { return false; },
-    async grantTempWhitelist() {},
+    grantTempWhitelist: (ip, sc, ttl, now, remaining) => unlocks.grant(ip, sc, ttl, now, remaining),
+    getActiveCaptchaUnlock: (ip, sc, now) => unlocks.getActive(ip, sc, now),
+    consumeCaptchaUnlockAttempt: (ip, sc, now) => unlocks.consume(ip, sc, now),
+    relockAfterUnlockExhausted: (ip, sc, now) => risk.relockAfterUnlockExhausted(ip, sc, now),
+    async pruneExpiredGateRows() {},
     async close() {},
   };
 

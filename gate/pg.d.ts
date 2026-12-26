@@ -8,6 +8,8 @@ declare module 'pg' {
     ssl?: boolean | { rejectUnauthorized?: boolean };
     max?: number;
     idleTimeoutMillis?: number;
+    connectionTimeoutMillis?: number;
+    statement_timeout?: number;
   }
 
   export interface QueryResult<R = Record<string, unknown>> {
@@ -18,6 +20,12 @@ declare module 'pg' {
   export class Pool {
     constructor(config?: PoolConfig);
     query<R = Record<string, unknown>>(text: string, values?: unknown[]): Promise<QueryResult<R>>;
+    connect(): Promise<PoolClient>;
     end(): Promise<void>;
+  }
+
+  export interface PoolClient {
+    query<R = Record<string, unknown>>(text: string, values?: unknown[]): Promise<QueryResult<R>>;
+    release(): void;
   }
 }

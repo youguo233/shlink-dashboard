@@ -7,11 +7,20 @@ import { PgGateDataStore } from './db.js';
 import type { GeoLookupResult } from './mmdb.js';
 import { MmdbReader } from './mmdb.js';
 import { signChallengeToken, verifyChallengeToken, verifyLinkPassword } from './password.js';
+import {
+  BoundedBurstLimiter,
+  BoundedLockoutCache,
+  isPlausibleShortCode,
+  lockCacheKey,
+  MAX_GATE_BODY_BYTES,
+  MAX_PASSWORD_LENGTH,
+  unlockMaxAttempts,
+} from './limits.js';
 import { DEFAULT_RISK_CONFIG } from './risk.js';
 import { renderPasswordPage, renderRateLimitedPage, renderUnlockPage } from './templates.js';
 
 const TURNSTILE_SITEVERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
-const MAX_FORM_BODY_BYTES = 16 * 1024;
+const MAX_FORM_BODY_BYTES = MAX_GATE_BODY_BYTES;
 const SKIP_SEGMENTS = new Set(['favicon.ico', 'robots.txt', 'rest', '__gate']);
 
 export type GateHandlerDeps = {
@@ -221,6 +230,47 @@ function sendJson(res: ServerResponse, status: number, data: unknown, extraHeade
   res.end(JSON.stringify(data));
 }
 
+const CLEARANCE_CLEAR_COOKIE =
+  'shlink_gate_clearance=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax';
+
+function sendRateLimited(
+  res: ServerResponse,
+  browser: boolean,
+  shortCode: string,
+  retryAfterSeconds: number,
+  unlockUrl: string,
+  distributed: boolean,
+  exhausted = false,
+  clearClearance = false,
+): void {
+  const headers: Record<string, string> = { 'Retry-After': String(retryAfterSeconds) };
+  if (clearClearance) headers['Set-Cookie'] = CLEARANCE_CLEAR_COOKIE;
+  if (browser) {
+    sendHtml(
+      res,
+      429,
+      renderRateLimitedPage({ shortCode, retryAfterSeconds, unlockUrl, distributed }),
+      headers,
+    );
+    return;
+  }
+  sendJson(
+    res,
+    429,
+    {
+      error: distributed ? 'link_rate_limited' : 'rate_limited',
+      message: exhausted
+        ? '验证后的尝试次数已用完，请重新完成验证。'
+        : distributed
+          ? '该短链接因分布式尝试过多已临时加强保护，请完成验证后继续。'
+          : '尝试次数过多，当前 IP 已被临时限制，请完成验证后解除。',
+      retry_after: retryAfterSeconds,
+      unlock_url: unlockUrl,
+    },
+    headers,
+  );
+}
+
 function buildPublicOrigin(req: IncomingMessage): string {
   const proto = (req.headers['x-forwarded-proto'] as string | undefined) || 'https';
   const host = req.headers.host || 'a.hiyyg.com';
@@ -367,6 +417,9 @@ function stripPwdFromPath(urlObj: URL): string {
 
 export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   const verifyTurnstile = deps.verifyTurnstile ?? defaultVerifyTurnstile;
+  const burstLimiter = new BoundedBurstLimiter({ limit: 20, windowMs: 10_000 });
+  const lockoutCache = new BoundedLockoutCache({ ttlMs: 8_000 });
+  let requestsSincePrune = 0;
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const clientIp = getClientIp(req);
@@ -381,6 +434,10 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
 
     // 2. CAPTCHA unlock endpoint
     if (pathname === '/__gate/unlock') {
+      if (req.method === 'POST' && !burstLimiter.allow('unlock:' + clientIp)) {
+        sendJson(res, 429, { error: 'rate_limited', message: '请求过于频繁，请稍后再试。' }, { 'Retry-After': '10' });
+        return;
+      }
       const turnstile = await deps.store.getTurnstileConfig();
 
       if (req.method === 'GET') {
@@ -440,13 +497,15 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
           return;
         }
 
-        // Clear this visitor's own IP lockouts only. Never lift a link-level distributed lock.
-        await deps.store.unlockIp(clientIp);
+        // Do not clear lockouts. A CAPTCHA grants a small server-side attempt budget only.
         await deps.store.grantTempWhitelist(
           clientIp,
           unlockShortCode,
           DEFAULT_RISK_CONFIG.lockDurationMs,
+          new Date(),
+          unlockMaxAttempts(),
         );
+        lockoutCache.invalidateIp(clientIp);
 
         const extraHeaders: Record<string, string> = {};
         if (unlockShortCode) {
@@ -478,13 +537,42 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
 
     // 3. Identify single-segment short code
     const segMatch = pathname.match(/^\/([^/]+)\/?$/);
-    const shortCode = segMatch ? decodeURIComponent(segMatch[1]) : null;
+    let shortCode: string | null = null;
+    if (segMatch) {
+      try {
+        shortCode = decodeURIComponent(segMatch[1]);
+      } catch {
+        sendJson(res, 400, { error: 'invalid_short_code' });
+        return;
+      }
+    }
+    if (shortCode && !SKIP_SEGMENTS.has(shortCode) && !isPlausibleShortCode(shortCode)) {
+      sendJson(res, 400, { error: 'invalid_short_code' });
+      return;
+    }
     if (!shortCode || SKIP_SEGMENTS.has(shortCode)) {
       await proxyToShlink(req, res, deps.upstreamUrl, {
         targetPathAndQuery: req.url || '/',
         clientIp,
       });
       return;
+    }
+
+    requestsSincePrune += 1;
+    if (requestsSincePrune >= 50) {
+      requestsSincePrune = 0;
+      void deps.store.pruneExpiredGateRows?.().catch(() => undefined);
+    }
+
+    const bypassTokenEarly =
+      typeof req.headers['x-gate-bypass-token'] === 'string' ? req.headers['x-gate-bypass-token'] : null;
+    if (!bypassTokenEarly) {
+      const cachedLock = lockoutCache.get(lockCacheKey(clientIp, shortCode));
+      if (cachedLock) {
+        const unlockRel = '/__gate/unlock?return_to=' + encodeURIComponent(pathname);
+        sendRateLimited(res, isBrowserRequest(req), shortCode, cachedLock.retryAfterSeconds, unlockRel, false);
+        return;
+      }
     }
 
     // 4. Lookup active link-level password rule and per-redirect-rule password overrides
@@ -565,9 +653,16 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
     const bypassToken =
       typeof req.headers['x-gate-bypass-token'] === 'string' ? req.headers['x-gate-bypass-token'] : null;
     const riskBypassed = await deps.store.isRiskBypassed(clientIp, shortCode, bypassToken);
-    const cleared = riskBypassed || hasLinkClearance(req, deps.challengeSecret, clientIp, shortCode);
+    const captchaUnlock = riskBypassed
+      ? null
+      : await deps.store.getActiveCaptchaUnlock(clientIp, shortCode);
+    const unlockAllows = Boolean(captchaUnlock && captchaUnlock.remainingAttempts > 0);
+    // The clearance cookie is never sufficient by itself. Only an unexpired Postgres
+    // unlock row with remaining_attempts > 0 may pass a lockout.
+    const cleared = riskBypassed || unlockAllows;
 
-    if (!riskBypassed && lockStatus.ipLocked) {
+    if (!riskBypassed && !unlockAllows && lockStatus.ipLocked) {
+      lockoutCache.set(lockCacheKey(clientIp, shortCode), lockStatus.retryAfterSeconds);
       if (browser) {
         sendHtml(
           res,
@@ -595,7 +690,8 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
       return;
     }
 
-    if (!riskBypassed && lockStatus.linkLocked && !cleared) {
+    if (!riskBypassed && !unlockAllows && lockStatus.linkLocked) {
+      lockoutCache.set(lockCacheKey(clientIp, shortCode), lockStatus.linkRetryAfterSeconds);
       if (browser) {
         sendHtml(
           res,
@@ -681,6 +777,14 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
     }
 
     // 8. Verify password
+    if (providedPwd.length > MAX_PASSWORD_LENGTH) {
+      sendJson(res, 400, { error: 'invalid_password', message: '密码过长。' });
+      return;
+    }
+    if (!burstLimiter.allow('pwd:' + clientIp)) {
+      sendRateLimited(res, browser, shortCode, 10, unlockRelUrl, false);
+      return;
+    }
     const valid = verifyLinkPassword(providedPwd, activePasswordHash);
     if (valid) {
       await deps.store.clearLinkFailures(clientIp, shortCode);
@@ -695,6 +799,42 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
     }
 
     // 9. Wrong password -> record failure & check if newly locked
+    if (!riskBypassed && captchaUnlock) {
+      const remaining = await deps.store.consumeCaptchaUnlockAttempt(clientIp, shortCode);
+      const failRes = await deps.store.recordFailure(clientIp, shortCode);
+      if (remaining === null || remaining <= 0) {
+        await deps.store.relockAfterUnlockExhausted(clientIp, shortCode);
+        const retry = Math.max(1, failRes.retryAfterSeconds || 60);
+        lockoutCache.set(lockCacheKey(clientIp, shortCode), retry);
+        sendRateLimited(res, browser, shortCode, retry, unlockRelUrl, false, true, true);
+        return;
+      }
+      if (browser) {
+        sendHtml(
+          res,
+          401,
+          renderPasswordPage({
+            shortCode,
+            hint: activeHint,
+            error: '密码错误，请重试。',
+            remainingAttempts: remaining,
+            actionUrl: cleanTargetPath,
+          }),
+        );
+      } else {
+        sendJson(res, 401, {
+          error: 'invalid_password',
+          message: '密码错误。',
+          remaining_attempts: remaining,
+          accepted_methods: {
+            query_param: 'pwd',
+            headers: ['X-Link-Password', 'X-Short-Link-Password'],
+          },
+        });
+      }
+      return;
+    }
+
     if (riskBypassed) {
       if (browser) {
         sendHtml(

@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Pool } from 'pg';
 import { matchIpPattern } from './conditions.js';
 import type {
@@ -40,9 +40,27 @@ export interface GateDataStore extends RiskStore {
   getRedirectRulePasswords?(shortCode: string): Promise<RedirectRulePasswordConfig[]>;
   getTurnstileConfig(): Promise<TurnstileConfig>;
   getShlinkRedirectRules(shortCode: string): Promise<ShlinkRuleLike[]>;
-  /** True when this request may skip rate-limit blocking and failure accounting, but not password checks. */
+  /** True when an admin IP whitelist or bypass token may skip rate-limit blocking. Not CAPTCHA unlocks. */
   isRiskBypassed(clientIp: string, shortCode: string, bypassToken: string | null): Promise<boolean>;
-  grantTempWhitelist(clientIp: string, shortCode: string | null, ttlMs: number, now?: Date): Promise<void>;
+  grantTempWhitelist(
+    clientIp: string,
+    shortCode: string | null,
+    ttlMs: number,
+    now?: Date,
+    remainingAttempts?: number,
+  ): Promise<void>;
+  /** Active CAPTCHA unlock, only if the Postgres row is unexpired and remaining_attempts > 0. */
+  getActiveCaptchaUnlock(clientIp: string, shortCode: string, now?: Date): Promise<{ remainingAttempts: number } | null>;
+  /**
+   * Atomically consume one wrong-password attempt from an active CAPTCHA unlock.
+   * Returns remaining attempts after the decrement, or null if no budget was available.
+   * Deletes the row when remaining reaches 0.
+   */
+  consumeCaptchaUnlockAttempt(clientIp: string, shortCode: string, now?: Date): Promise<number | null>;
+  /** Ensure this IP is locked for this short code after a CAPTCHA attempt budget is exhausted. */
+  relockAfterUnlockExhausted(clientIp: string, shortCode: string, now?: Date): Promise<void>;
+  /** Delete expired CAPTCHA unlock rows and stale unlocked risk rows. */
+  pruneExpiredGateRows(now?: Date): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -91,6 +109,8 @@ export class PgGateDataStore implements GateDataStore {
       ssl: opts.ssl ? { rejectUnauthorized: false } : undefined,
       max: 5,
       idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 3_000,
+      statement_timeout: 3_000,
     });
     this.#shlinkUpstreamUrl = opts.shlinkUpstreamUrl.replace(/\/+$/, '');
     this.#riskConfig = { ...DEFAULT_RISK_CONFIG, ...opts.riskConfig };
@@ -105,26 +125,115 @@ export class PgGateDataStore implements GateDataStore {
     shortCode: string | null,
     ttlMs: number,
     now: Date = new Date(),
+    remainingAttempts = 3,
   ): Promise<void> {
     const expires = new Date(now.getTime() + ttlMs);
+    const unlockId = randomUUID();
+    const budget = Math.max(1, Math.floor(remainingAttempts));
     await this.#pool.query(
-      `INSERT INTO link_gate_temp_whitelist (scope_key, client_ip, short_code, expires_at, created_at)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (scope_key) DO UPDATE SET expires_at = EXCLUDED.expires_at, created_at = EXCLUDED.created_at`,
-      [tempWhitelistScopeKey(clientIp, shortCode), clientIp, shortCode, expires, now],
+      `INSERT INTO link_gate_temp_whitelist
+         (scope_key, client_ip, short_code, expires_at, created_at, remaining_attempts, unlock_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (scope_key) DO UPDATE SET
+         expires_at = EXCLUDED.expires_at,
+         created_at = EXCLUDED.created_at,
+         remaining_attempts = EXCLUDED.remaining_attempts,
+         unlock_id = EXCLUDED.unlock_id`,
+      [tempWhitelistScopeKey(clientIp, shortCode), clientIp, shortCode, expires, now, budget, unlockId],
+    );
+  }
+
+  async getActiveCaptchaUnlock(
+    clientIp: string,
+    shortCode: string,
+    now: Date = new Date(),
+  ): Promise<{ remainingAttempts: number } | null> {
+    const res = await this.#pool.query<{ remaining_attempts: number }>(
+      `SELECT remaining_attempts FROM link_gate_temp_whitelist
+       WHERE scope_key = ANY($1) AND expires_at > $2 AND remaining_attempts > 0
+       ORDER BY CASE WHEN short_code IS NULL THEN 1 ELSE 0 END
+       LIMIT 1`,
+      [[tempWhitelistScopeKey(clientIp, shortCode), tempWhitelistScopeKey(clientIp, null)], now],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return { remainingAttempts: Number(row.remaining_attempts) };
+  }
+
+  async consumeCaptchaUnlockAttempt(
+    clientIp: string,
+    shortCode: string,
+    now: Date = new Date(),
+  ): Promise<number | null> {
+    const client = await this.#pool.connect();
+    try {
+      await client.query('BEGIN');
+      const picked = await client.query<{ scope_key: string }>(
+        `SELECT scope_key FROM link_gate_temp_whitelist
+         WHERE scope_key = ANY($1) AND expires_at > $2 AND remaining_attempts > 0
+         ORDER BY CASE WHEN short_code IS NULL THEN 1 ELSE 0 END
+         LIMIT 1
+         FOR UPDATE`,
+        [[tempWhitelistScopeKey(clientIp, shortCode), tempWhitelistScopeKey(clientIp, null)], now],
+      );
+      const scope = picked.rows[0]?.scope_key;
+      if (!scope) {
+        await client.query('COMMIT');
+        return null;
+      }
+      const updated = await client.query<{ remaining_attempts: number }>(
+        `UPDATE link_gate_temp_whitelist
+         SET remaining_attempts = GREATEST(0, remaining_attempts - 1)
+         WHERE scope_key = $1
+         RETURNING remaining_attempts`,
+        [scope],
+      );
+      const remaining = Number(updated.rows[0]?.remaining_attempts ?? 0);
+      if (remaining <= 0) {
+        await client.query(`DELETE FROM link_gate_temp_whitelist WHERE scope_key = $1`, [scope]);
+      }
+      await client.query('COMMIT');
+      return remaining;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async relockAfterUnlockExhausted(clientIp: string, shortCode: string, now: Date = new Date()): Promise<void> {
+    const lockedUntil = new Date(now.getTime() + this.#riskConfig.lockDurationMs);
+    await this.#pool.query(
+      `INSERT INTO link_gate_risk_state
+         (scope_key, client_ip, short_code, fail_count, window_started_at, locked_until, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $5)
+       ON CONFLICT (scope_key) DO UPDATE SET
+         locked_until = GREATEST(COALESCE(link_gate_risk_state.locked_until, EXCLUDED.locked_until), EXCLUDED.locked_until),
+         updated_at = EXCLUDED.updated_at`,
+      [
+        linkScopeKey(clientIp, shortCode),
+        clientIp,
+        shortCode,
+        this.#riskConfig.perLinkMaxFails,
+        now,
+        lockedUntil,
+      ],
+    );
+  }
+
+  async pruneExpiredGateRows(now: Date = new Date()): Promise<void> {
+    await this.#pool.query(`DELETE FROM link_gate_temp_whitelist WHERE expires_at <= $1 OR remaining_attempts <= 0`, [now]);
+    const staleBefore = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    await this.#pool.query(
+      `DELETE FROM link_gate_risk_state
+       WHERE updated_at < $1
+         AND (locked_until IS NULL OR locked_until <= $2)`,
+      [staleBefore, now],
     );
   }
 
   async isRiskBypassed(clientIp: string, shortCode: string, bypassToken: string | null): Promise<boolean> {
-    const now = new Date();
-    const temp = await this.#pool.query(
-      `SELECT 1 FROM link_gate_temp_whitelist
-       WHERE scope_key = ANY($1) AND expires_at > $2
-       LIMIT 1`,
-      [[tempWhitelistScopeKey(clientIp, shortCode), tempWhitelistScopeKey(clientIp, null)], now],
-    );
-    if ((temp.rowCount ?? 0) > 0) return true;
-
     const cidrs = await this.#pool.query<{ cidr: string }>(`SELECT cidr FROM link_gate_ip_whitelist`);
     if (cidrs.rows.some((row) => matchIpPattern(clientIp, row.cidr))) return true;
 

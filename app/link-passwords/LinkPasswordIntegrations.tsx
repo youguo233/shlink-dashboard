@@ -400,6 +400,8 @@ const ShortCodePasswordEditor: FC<{
           onChange={(e) => setPassword(e.target.value)}
           disabled={saving}
           autoComplete="new-password"
+          data-1p-ignore="true"
+          data-lpignore="true"
         />
         <LabelledInput
           label="Optional hint (shown on password page)"
@@ -560,6 +562,8 @@ const CreateShortUrlPasswordCard: FC<{
                 onChange={(e) => onChange({ ...config, password: e.target.value })}
                 placeholder="Enter password to protect this link"
                 autoComplete="new-password"
+                data-1p-ignore="true"
+                data-lpignore="true"
               />
               <LabelledInput
                 label="Optional hint (shown on password page)"
@@ -695,6 +699,8 @@ const RedirectRulePasswordSection: FC<{
             }
             placeholder={draft?.hasExistingPassword ? 'Leave blank to keep existing password' : 'Enter password for this rule'}
             autoComplete="new-password"
+            data-1p-ignore="true"
+            data-lpignore="true"
           />
           <LabelledInput
             label="Optional hint (shown on password page)"

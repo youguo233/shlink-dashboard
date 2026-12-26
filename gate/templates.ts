@@ -271,7 +271,7 @@ export function renderPasswordPage(opts: {
     <form method="post" action="${escapeHtml(opts.actionUrl)}" autocomplete="off">
       <label for="pwd">访问密码</label>
       <div class="field">
-        <input id="pwd" name="pwd" type="password" placeholder="请输入密码" required autofocus />
+        <input id="pwd" name="pwd" type="password" placeholder="请输入密码" required autofocus autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" autocorrect="off" autocapitalize="off" spellcheck="false" />
         <button type="button" class="toggle-btn" id="togglePwd" aria-label="显示或隐藏密码">显示</button>
       </div>
       <button type="submit" class="btn">继续访问</button>

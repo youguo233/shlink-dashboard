@@ -155,6 +155,19 @@ export class MemoryRiskStore implements RiskStore {
     );
   }
 
+  async relockAfterUnlockExhausted(clientIp: string, shortCode: string, now: Date = new Date()): Promise<void> {
+    const key = linkScopeKey(clientIp, shortCode);
+    const lockedUntil = new Date(now.getTime() + this.#config.lockDurationMs);
+    const existing = this.#entries.get(key);
+    this.#entries.set(key, {
+      clientIp,
+      shortCode,
+      failCount: existing?.failCount ?? this.#config.perLinkMaxFails,
+      windowStartedAt: existing?.windowStartedAt ?? now,
+      lockedUntil,
+    });
+  }
+
   async clearLinkFailures(clientIp: string, shortCode: string): Promise<void> {
     this.#entries.delete(linkScopeKey(clientIp, shortCode));
   }
