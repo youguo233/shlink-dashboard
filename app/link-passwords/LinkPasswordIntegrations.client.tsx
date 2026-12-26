@@ -470,7 +470,7 @@ const CreateShortUrlPasswordCard: FC<{
   statusBanner: { type: 'success' | 'error'; message: string } | null;
 }> = ({ config, onChange, statusBanner }) => {
   return (
-    <div className="mt-4">
+    <div className="w-full">
       <SimpleCard title="Password protection (optional)" bodyClassName="flex flex-col gap-y-3">
         {statusBanner && (
           <div
@@ -587,6 +587,7 @@ export const LinkPasswordIntegrations: FC<{
   const [redirectModalPortalHost, setRedirectModalPortalHost] = useState<HTMLElement | null>(null);
 
   const isCreatePage = pathname.endsWith('/create-short-url');
+  const isOverviewPage = pathname.endsWith('/overview');
   const redirectRulesMatch = pathname.match(/\/short-code\/([^/]+)\/redirect-rules\/?$/);
   const redirectRulesShortCode = redirectRulesMatch ? decodeURIComponent(redirectRulesMatch[1]) : null;
 
@@ -604,43 +605,77 @@ export const LinkPasswordIntegrations: FC<{
     refreshProtectedCodes();
   }, [refreshProtectedCodes, pathname]);
 
-  // Place A & C (page-level portals): attach a clean mount container inside <main> on create-short-url and redirect-rules pages
+  // Place A & C (page-level portals): keep password cards inside Shlink's content column.
+  // There is no <main>; the padded column is `.container.mx-auto`. Appending to the outer
+  // wrapper puts the card under the fixed sidebar and below Save.
   useEffect(() => {
     const root = containerRef.current;
     if (!root) return;
 
-    const ensureHost = (kind: string): HTMLElement | null => {
-      const main = root.querySelector('main') ?? root;
-      const existing = main.querySelector(`[${INJECTED_PORTAL_ATTR}="${kind}"]`) as HTMLElement | null;
-      if (existing) return existing;
-      const div = document.createElement('div');
-      div.setAttribute(INJECTED_PORTAL_ATTR, kind);
-      div.className = 'mt-4';
-      main.appendChild(div);
-      return div;
+    const contentColumn = (): HTMLElement =>
+      (root.querySelector('.container.mx-auto') as HTMLElement | null) ?? root;
+
+    const findAdvancedCreateForm = (): HTMLFormElement | null => {
+      const forms = Array.from(root.querySelectorAll<HTMLFormElement>('form[name="shortUrlForm"]'));
+      return (
+        forms.find((form) => {
+          const text = form.textContent ?? '';
+          return text.includes('Extra checks') || text.includes('Main options') || text.includes('Configure behavior');
+        }) ?? null
+      );
+    };
+
+    const placeCreateHost = (): HTMLElement | null => {
+      const wantsCreateCard = isCreatePage || isOverviewPage;
+      const form = wantsCreateCard ? findAdvancedCreateForm() : null;
+      const existing = root.querySelector(`[${INJECTED_PORTAL_ATTR}="create"]`) as HTMLElement | null;
+      if (!form) {
+        existing?.remove();
+        return null;
+      }
+      const submit = form.querySelector<HTMLButtonElement>('button[type="submit"]');
+      const saveWrap = submit?.parentElement ?? null;
+      const host = existing ?? document.createElement('div');
+      host.setAttribute(INJECTED_PORTAL_ATTR, 'create');
+      host.className = 'w-full';
+      if (saveWrap && saveWrap.parentElement === form) {
+        if (host.nextElementSibling !== saveWrap || host.parentElement !== form) {
+          form.insertBefore(host, saveWrap);
+        }
+      } else if (host.parentElement !== form) {
+        form.appendChild(host);
+      }
+      return host;
+    };
+
+    const placeRedirectRulesHost = (): HTMLElement | null => {
+      const existing = root.querySelector(`[${INJECTED_PORTAL_ATTR}="redirect-rules"]`) as HTMLElement | null;
+      if (!redirectRulesShortCode) {
+        existing?.remove();
+        return null;
+      }
+      const column = contentColumn();
+      const host = existing ?? document.createElement('div');
+      host.setAttribute(INJECTED_PORTAL_ATTR, 'redirect-rules');
+      host.className = 'mt-4 w-full';
+      if (host.parentElement !== column) {
+        column.appendChild(host);
+      }
+      return host;
     };
 
     const syncHosts = () => {
-      if (isCreatePage) {
-        setCreatePortalHost(ensureHost('create'));
-      } else {
-        setCreatePortalHost(null);
-        root.querySelector(`[${INJECTED_PORTAL_ATTR}="create"]`)?.remove();
-      }
-
-      if (redirectRulesShortCode) {
-        setRedirectRulesPortalHost(ensureHost('redirect-rules'));
-      } else {
-        setRedirectRulesPortalHost(null);
-        root.querySelector(`[${INJECTED_PORTAL_ATTR}="redirect-rules"]`)?.remove();
-      }
+      const createHost = placeCreateHost();
+      setCreatePortalHost((prev) => (prev === createHost ? prev : createHost));
+      const redirectHost = placeRedirectRulesHost();
+      setRedirectRulesPortalHost((prev) => (prev === redirectHost ? prev : redirectHost));
     };
 
     syncHosts();
     const observer = new MutationObserver(syncHosts);
     observer.observe(root, { childList: true, subtree: true });
     return () => observer.disconnect();
-  }, [containerRef, isCreatePage, redirectRulesShortCode]);
+  }, [containerRef, isCreatePage, isOverviewPage, redirectRulesShortCode]);
 
   // Place B (dropdown menu item) & Place C (Redirect rule modal body portal)
   useEffect(() => {
@@ -718,7 +753,7 @@ export const LinkPasswordIntegrations: FC<{
   return (
     <>
       {/* Place A: Create short URL page */}
-      {isCreatePage &&
+      {(isCreatePage || isOverviewPage) &&
         createPortalHost &&
         createPortal(
           <CreateShortUrlPasswordCard

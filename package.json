@@ -23,7 +23,8 @@
     "migration:create": "./node_modules/tsx/dist/cli.mjs ./node_modules/@mikro-orm/cli/cli.js migration:create --config ./migrations.config.ts",
     "migration:run": "./node_modules/tsx/dist/cli.mjs ./node_modules/@mikro-orm/cli/cli.js migration:up --config ./migrations.config.ts",
     "migration:down": "./node_modules/tsx/dist/cli.mjs ./node_modules/@mikro-orm/cli/cli.js migration:down --config ./migrations.config.ts",
-    "password:hash": "tsx ./scripts/hash-password.ts"
+    "password:hash": "tsx ./scripts/hash-password.ts",
+    "postinstall": "node scripts/patch-overview-advanced-options.mjs"
   },
   "dependencies": {
     "@fortawesome/fontawesome-svg-core": "^7.3.1",
