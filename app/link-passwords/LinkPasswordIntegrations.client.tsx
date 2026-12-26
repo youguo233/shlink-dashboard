@@ -149,7 +149,7 @@ const ConditionsEditor: FC<{
               onChange={(e) =>
                 update(idx, { type: e.target.value as GateConditionType, matchKey: undefined })
               }
-              className="h-9 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-main dark:bg-dm-main px-2.5 text-sm"
+              className="h-9 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-primary dark:bg-dm-primary text-lm-input-text dark:text-dm-input-text [&>option]:bg-lm-primary [&>option]:text-lm-input-text dark:[&>option]:bg-dm-primary dark:[&>option]:text-dm-input-text px-2.5 text-sm"
             >
               {CONDITION_TYPE_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -164,7 +164,7 @@ const ConditionsEditor: FC<{
                 disabled={disabled}
                 onChange={(e) => update(idx, { matchKey: e.target.value })}
                 placeholder="Param name"
-                className="h-9 w-32 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-main dark:bg-dm-main px-2.5 text-sm"
+                className="h-9 w-32 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-primary dark:bg-dm-primary text-lm-input-text dark:text-dm-input-text [&>option]:bg-lm-primary [&>option]:text-lm-input-text dark:[&>option]:bg-dm-primary dark:[&>option]:text-dm-input-text px-2.5 text-sm"
               />
             )}
             <input
@@ -173,7 +173,7 @@ const ConditionsEditor: FC<{
               disabled={disabled}
               onChange={(e) => update(idx, { matchValue: e.target.value })}
               placeholder={meta?.placeholder ?? 'Value'}
-              className="h-9 flex-1 min-w-36 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-main dark:bg-dm-main px-2.5 text-sm"
+              className="h-9 flex-1 min-w-36 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-primary dark:bg-dm-primary text-lm-input-text dark:text-dm-input-text [&>option]:bg-lm-primary [&>option]:text-lm-input-text dark:[&>option]:bg-dm-primary dark:[&>option]:text-dm-input-text px-2.5 text-sm"
             />
             {conditions.length > 1 && (
               <Button type="button" variant="secondary" disabled={disabled} onClick={() => remove(idx)}>
@@ -361,7 +361,7 @@ const ShortCodePasswordEditor: FC<{
             value={mode}
             onChange={(e) => setMode(e.target.value as GateMode)}
             disabled={saving}
-            className="h-10 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-main dark:bg-dm-main px-3 text-sm"
+            className="h-10 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-primary dark:bg-dm-primary text-lm-input-text dark:text-dm-input-text [&>option]:bg-lm-primary [&>option]:text-lm-input-text dark:[&>option]:bg-dm-primary dark:[&>option]:text-dm-input-text px-3 text-sm"
           >
             <option value="always">Always require password</option>
             <option value="require_on_match">Require password when condition / redirect rule matches</option>
@@ -376,7 +376,7 @@ const ShortCodePasswordEditor: FC<{
               value={conditionSource}
               onChange={(e) => setConditionSource(e.target.value as ConditionSource)}
               disabled={saving}
-              className="h-10 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-main dark:bg-dm-main px-3 text-sm"
+              className="h-10 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-primary dark:bg-dm-primary text-lm-input-text dark:text-dm-input-text [&>option]:bg-lm-primary [&>option]:text-lm-input-text dark:[&>option]:bg-dm-primary dark:[&>option]:text-dm-input-text px-3 text-sm"
             >
               <option value="shlink_rule">Linked Shlink redirect rule on /{shortCode}</option>
               <option value="custom">Custom conditions (GeoIP, IP/CIDR, Device, Query...)</option>
@@ -392,7 +392,7 @@ const ShortCodePasswordEditor: FC<{
             value={shlinkRulePriority}
             onChange={(e) => setShlinkRulePriority(e.target.value)}
             disabled={saving}
-            className="h-10 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-main dark:bg-dm-main px-3 text-sm"
+            className="h-10 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-primary dark:bg-dm-primary text-lm-input-text dark:text-dm-input-text [&>option]:bg-lm-primary [&>option]:text-lm-input-text dark:[&>option]:bg-dm-primary dark:[&>option]:text-dm-input-text px-3 text-sm"
           >
             <option value="0">Any redirect rule on /{shortCode}</option>
             {redirectRules.map((r) => (
@@ -419,7 +419,7 @@ const ShortCodePasswordEditor: FC<{
               value={matchLogic}
               onChange={(e) => setMatchLogic(e.target.value as MatchLogic)}
               disabled={saving}
-              className="h-8 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-main dark:bg-dm-main px-2 text-sm"
+              className="h-8 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-primary dark:bg-dm-primary text-lm-input-text dark:text-dm-input-text [&>option]:bg-lm-primary [&>option]:text-lm-input-text dark:[&>option]:bg-dm-primary dark:[&>option]:text-dm-input-text px-2 text-sm"
             >
               <option value="all">ALL conditions (AND)</option>
               <option value="any">ANY condition (OR)</option>
@@ -452,7 +452,7 @@ const ShortCodePasswordEditor: FC<{
               Close
             </Button>
           )}
-          <Button type="button" disabled={saving} onClick={handleSave}>
+          <Button type="button" solid disabled={saving} onClick={handleSave}>
             {saving ? 'Saving...' : existingId ? 'Update password' : 'Save password'}
           </Button>
         </div>
@@ -519,7 +519,7 @@ const CreateShortUrlPasswordCard: FC<{
                 <select
                   value={config.mode}
                   onChange={(e) => onChange({ ...config, mode: e.target.value as GateMode })}
-                  className="h-10 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-main dark:bg-dm-main px-3 text-sm"
+                  className="h-10 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-primary dark:bg-dm-primary text-lm-input-text dark:text-dm-input-text [&>option]:bg-lm-primary [&>option]:text-lm-input-text dark:[&>option]:bg-dm-primary dark:[&>option]:text-dm-input-text px-3 text-sm"
                 >
                   <option value="always">Always require password</option>
                   <option value="require_on_match">Conditional: require password on match</option>
@@ -533,7 +533,7 @@ const CreateShortUrlPasswordCard: FC<{
                   <select
                     value={config.matchLogic}
                     onChange={(e) => onChange({ ...config, matchLogic: e.target.value as MatchLogic })}
-                    className="h-10 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-main dark:bg-dm-main px-3 text-sm"
+                    className="h-10 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-primary dark:bg-dm-primary text-lm-input-text dark:text-dm-input-text [&>option]:bg-lm-primary [&>option]:text-lm-input-text dark:[&>option]:bg-dm-primary dark:[&>option]:text-dm-input-text px-3 text-sm"
                   >
                     <option value="all">ALL conditions (AND)</option>
                     <option value="any">ANY condition (OR)</option>
@@ -781,10 +781,13 @@ export const LinkPasswordIntegrations: FC<{
             if (e.target === e.currentTarget) setModalShortCode(null);
           }}
         >
-          <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-lg bg-lm-main dark:bg-dm-main border border-lm-border dark:border-dm-border shadow-xl p-5">
+          <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-lg bg-lm-primary dark:bg-dm-primary text-lm-text dark:text-dm-text border border-lm-border dark:border-dm-border shadow-xl p-5">
             <div className="flex items-center justify-between pb-3 mb-4 border-b border-lm-border dark:border-dm-border">
               <h3 className="text-lg font-semibold m-0">
-                Password protection: <code>/{modalShortCode}</code>
+                Password protection:{' '}
+                <code className="rounded px-1.5 py-0.5 text-base font-mono bg-lm-secondary dark:bg-dm-secondary text-lm-text dark:text-dm-text">
+                  /{modalShortCode}
+                </code>
               </h3>
               <button
                 type="button"
