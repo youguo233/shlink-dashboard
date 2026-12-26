@@ -8,7 +8,7 @@ import {
 } from '../../gate/conditions';
 import type { GateDataStore, TurnstileConfig } from '../../gate/db';
 import { createGateHandler, isBrowserRequest, sanitizeReturnTo } from '../../gate/index';
-import { hashLinkPassword, verifyLinkPassword } from '../../gate/password';
+import { hashLinkPassword, signChallengeToken, verifyLinkPassword } from '../../gate/password';
 import { MemoryRiskStore } from '../../gate/risk';
 
 describe('gate/password', () => {
@@ -118,7 +118,7 @@ describe('gate HTTP handler end-to-end', () => {
     lockDurationMs: 60_000,
   });
 
-  const secretHash = hashLinkPassword('my-pass');
+  let secretHash = hashLinkPassword('my-pass');
 
   const store: GateDataStore = {
     async getActiveRule(shortCode) {
@@ -133,6 +133,19 @@ describe('gate HTTP handler end-to-end', () => {
           conditions: [],
           shlinkRulePriority: null,
           hint: '测试提示',
+        };
+      }
+      if (shortCode === 'protected-b') {
+        return {
+          shortCode: 'protected-b',
+          enabled: true,
+          passwordHash: secretHash,
+          mode: 'always',
+          conditionSource: 'none',
+          matchLogic: 'all',
+          conditions: [],
+          shlinkRulePriority: null,
+          hint: '',
         };
       }
       if (shortCode === 'cond-cn') {
@@ -324,4 +337,82 @@ describe('gate HTTP handler end-to-end', () => {
     expect(isBrowserRequest({ headers: { accept: 'application/json,text/html' } } as http.IncomingMessage)).toBe(false);
     expect(isBrowserRequest({ headers: { accept: '*/*' } } as http.IncomingMessage)).toBe(false);
   });
+
+  it('sets a signed access cookie after password verification and accepts it on repeat visits', async () => {
+    const verified = await fetch(`${gateUrl}/protected`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'text/html' },
+      body: 'pwd=my-pass',
+      redirect: 'manual',
+    });
+    expect(verified.status).toBe(302);
+    expect(verified.headers.get('cache-control')).toContain('no-store');
+    expect(verified.headers.get('cache-control')).toContain('private');
+    const setCookie = verified.headers.get('set-cookie') ?? '';
+    expect(setCookie).toContain('shlink_gate_access=');
+    expect(setCookie).toContain('HttpOnly');
+    expect(setCookie).toContain('Secure');
+    expect(setCookie).toContain('SameSite=Lax');
+    expect(setCookie).toContain('Path=/protected');
+    expect(setCookie).toContain('Max-Age=3600');
+    const cookie = setCookie.split(';')[0];
+
+    const repeat = await fetch(`${gateUrl}/protected`, {
+      headers: { Accept: 'text/html', Cookie: cookie },
+      redirect: 'manual',
+    });
+    expect(repeat.status).toBe(302);
+    expect(repeat.headers.get('location')).toBe('https://target.example.com/dest');
+    expect(repeat.headers.get('cache-control')).toContain('no-store');
+    expect(repeat.headers.get('cache-control')).toContain('private');
+  });
+
+  it('rejects an expired access cookie', async () => {
+    const { passwordFingerprint } = await import('../../gate/index');
+    const token = signChallengeToken(
+      JSON.stringify({
+        shortCode: 'protected',
+        fp: passwordFingerprint(secretHash),
+        exp: Date.now() - 1000,
+      }),
+      'test-secret',
+    );
+    const resp = await fetch(`${gateUrl}/protected`, {
+      headers: { Accept: 'application/json', Cookie: `shlink_gate_access=${token}` },
+      redirect: 'manual',
+    });
+    expect(resp.status).toBe(401);
+  });
+
+  it('does not let an access cookie for one short code unlock another', async () => {
+    const verified = await fetch(`${gateUrl}/protected?pwd=my-pass`, { redirect: 'manual' });
+    expect(verified.status).toBe(302);
+    const cookie = (verified.headers.get('set-cookie') ?? '').split(';')[0];
+    expect(cookie.startsWith('shlink_gate_access=')).toBe(true);
+
+    const other = await fetch(`${gateUrl}/protected-b`, {
+      headers: { Accept: 'application/json', Cookie: cookie },
+      redirect: 'manual',
+    });
+    expect(other.status).toBe(401);
+  });
+
+  it('invalidates previously issued access cookies when the link password changes', async () => {
+    const verified = await fetch(`${gateUrl}/protected?pwd=my-pass`, { redirect: 'manual' });
+    const cookie = (verified.headers.get('set-cookie') ?? '').split(';')[0];
+    const before = await fetch(`${gateUrl}/protected`, {
+      headers: { Accept: 'application/json', Cookie: cookie },
+      redirect: 'manual',
+    });
+    expect(before.status).toBe(302);
+
+    secretHash = hashLinkPassword('changed-pass');
+    const after = await fetch(`${gateUrl}/protected`, {
+      headers: { Accept: 'application/json', Cookie: cookie },
+      redirect: 'manual',
+    });
+    expect(after.status).toBe(401);
+    secretHash = hashLinkPassword('my-pass');
+  });
+
 });

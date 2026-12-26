@@ -1,4 +1,4 @@
-import { randomInt } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import http from 'node:http';
 import { normalizeClientIp, shouldRequirePassword } from './conditions.js';
@@ -48,6 +48,58 @@ export function sanitizeReturnTo(raw: string | null | undefined): string {
   return trimmed;
 }
 
+
+
+const ACCESS_COOKIE = 'shlink_gate_access';
+
+function accessTtlSeconds(): number {
+  const raw = Number(process.env.SHLINK_GATE_ACCESS_TTL_SECONDS ?? '3600');
+  if (!Number.isFinite(raw) || raw <= 0) return 3600;
+  return Math.floor(raw);
+}
+
+export function passwordFingerprint(passwordHash: string): string {
+  return createHash('sha256').update(passwordHash).digest('hex').slice(0, 16);
+}
+
+function accessCookiePath(shortCode: string): string {
+  return `/${encodeURIComponent(shortCode)}`;
+}
+
+function buildAccessCookie(shortCode: string, passwordHash: string, secret: string, now = Date.now()): string {
+  const ttl = accessTtlSeconds();
+  const token = signChallengeToken(
+    JSON.stringify({
+      shortCode,
+      fp: passwordFingerprint(passwordHash),
+      exp: now + ttl * 1000,
+    }),
+    secret,
+  );
+  return `${ACCESS_COOKIE}=${token}; Path=${accessCookiePath(shortCode)}; Max-Age=${ttl}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+export function hasValidAccessCookie(
+  req: IncomingMessage,
+  secret: string,
+  shortCode: string,
+  passwordHash: string,
+  now = Date.now(),
+): boolean {
+  const raw = parseCookies(typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined)[ACCESS_COOKIE];
+  if (!raw) return false;
+  const payload = verifyChallengeToken(raw, secret);
+  if (!payload) return false;
+  try {
+    const parsed = JSON.parse(payload) as { shortCode?: unknown; fp?: unknown; exp?: unknown };
+    if (parsed.shortCode !== shortCode) return false;
+    if (parsed.fp !== passwordFingerprint(passwordHash)) return false;
+    if (typeof parsed.exp !== 'number' || parsed.exp <= now) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const CLEARANCE_COOKIE = 'shlink_gate_clearance';
 
@@ -223,6 +275,7 @@ function proxyToShlink(
     forceGet?: boolean;
     noStore?: boolean;
     clientIp: string;
+    setCookie?: string;
   },
 ): Promise<void> {
   return new Promise((resolve) => {
@@ -268,6 +321,16 @@ function proxyToShlink(
         }
         if (opts.noStore) {
           respHeaders['cache-control'] = 'no-store, private';
+        }
+        if (opts.setCookie) {
+          const existing = respHeaders['set-cookie'];
+          if (!existing) {
+            respHeaders['set-cookie'] = opts.setCookie;
+          } else if (Array.isArray(existing)) {
+            respHeaders['set-cookie'] = [...existing, opts.setCookie];
+          } else {
+            respHeaders['set-cookie'] = [existing, opts.setCookie];
+          }
         }
         res.writeHead(proxyRes.statusCode ?? 502, respHeaders);
         proxyRes.pipe(res);
@@ -548,6 +611,17 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
     }
 
     const providedPwd = headerPwd ?? queryPwd ?? formPwd;
+    const accessGranted = hasValidAccessCookie(req, deps.challengeSecret, shortCode, rule.passwordHash);
+
+    if ((providedPwd === null || providedPwd === undefined || providedPwd === '') && accessGranted) {
+      await proxyToShlink(req, res, deps.upstreamUrl, {
+        targetPathAndQuery: cleanTargetPath,
+        forceGet: req.method === 'POST',
+        noStore: true,
+        clientIp,
+      });
+      return;
+    }
 
     if (providedPwd === null || providedPwd === undefined || providedPwd === '') {
       if (browser) {
@@ -582,6 +656,7 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
         forceGet: req.method === 'POST',
         noStore: true,
         clientIp,
+        setCookie: buildAccessCookie(shortCode, rule.passwordHash, deps.challengeSecret),
       });
       return;
     }

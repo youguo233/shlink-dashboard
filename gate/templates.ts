@@ -59,16 +59,19 @@ const BASE_STYLES = `
     margin: 0;
     padding: 0;
     min-height: 100%;
+    min-height: 100dvh;
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
   body {
+    min-height: 100dvh;
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 24px 16px;
+    padding: 24px;
+    overflow: auto;
   }
   .card {
     width: 100%;
