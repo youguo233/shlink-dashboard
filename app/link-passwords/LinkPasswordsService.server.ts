@@ -22,6 +22,7 @@ export type ActiveLockoutView = {
   shortCode: string | null;
   failCount: number;
   lockedUntil: string;
+  kind: 'ip' | 'distributed';
 };
 
 export type SaveLinkPasswordRuleInput = {
@@ -97,6 +98,7 @@ export class LinkPasswordsService {
         shortCode: r.shortCode,
         failCount: r.failCount,
         lockedUntil: r.lockedUntil!.toISOString(),
+        kind: r.clientIp === '__all__' ? ('distributed' as const) : ('ip' as const),
       }));
   }
 
@@ -214,7 +216,13 @@ export class LinkPasswordsService {
 
   async unlockIp(clientIp: string): Promise<number> {
     const ip = clientIp.trim();
-    if (!ip) return 0;
+    if (!ip || ip === '__all__') return 0;
     return this.#em.nativeDelete(LinkGateRiskState, { clientIp: ip });
+  }
+
+  async clearLinkLevelLock(shortCode: string): Promise<number> {
+    const code = shortCode.trim();
+    if (!code) return 0;
+    return this.#em.nativeDelete(LinkGateRiskState, { clientIp: '__all__', shortCode: code });
   }
 }

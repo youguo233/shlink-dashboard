@@ -296,6 +296,7 @@ export function renderRateLimitedPage(opts: {
   shortCode: string;
   retryAfterSeconds: number;
   unlockUrl: string;
+  distributed?: boolean;
 }): string {
   const mins = Math.max(1, Math.ceil(opts.retryAfterSeconds / 60));
   const body = `
@@ -307,8 +308,16 @@ export function renderRateLimitedPage(opts: {
       </svg>
     </div>
     <h1>访问已临时受限</h1>
-    <p class="subtitle">密码错误次数过多，为防止暴力破解，当前网络已触发临时保护（约 ${mins} 分钟后自动恢复）。</p>
-    <div class="alert alert-warn" role="status">如果是误触，完成下方人机验证即可立即解除限制。</div>
+    <p class="subtitle">${
+      opts.distributed
+        ? `该短链接在短时间内收到过多错误密码，已开启分布式防爆破保护（约 ${mins} 分钟后自动恢复）。`
+        : `密码错误次数过多，为防止暴力破解，当前网络已触发临时保护（约 ${mins} 分钟后自动恢复）。`
+    }</p>
+    <div class="alert alert-warn" role="status">${
+      opts.distributed
+        ? '完成人机验证后，仅当前访问者可以继续输入密码，其他未验证的来源仍受保护。'
+        : '如果是误触，完成下方人机验证即可立即解除限制。'
+    }</div>
     <a class="btn" href="${escapeHtml(opts.unlockUrl)}">前往验证并解除限制</a>
     <div class="footer">短链标识：${escapeHtml(opts.shortCode)}</div>
   `;
@@ -327,6 +336,7 @@ export function renderMathChallengeSvg(expression: string): string {
 
 export function renderUnlockPage(opts: {
   returnTo: string;
+  shortCode?: string;
   turnstileSiteKey?: string;
   mathChallenge?: { expression: string; token: string };
   error?: string;
@@ -381,6 +391,7 @@ export function renderUnlockPage(opts: {
     ${errorBlock}
     <form method="post" action="/__gate/unlock">
       <input type="hidden" name="return_to" value="${escapeHtml(opts.returnTo)}" />
+      ${opts.shortCode ? `<input type="hidden" name="short_code" value="${escapeHtml(opts.shortCode)}" />` : ''}
       ${challengeHtml}
       <button type="submit" class="btn">验证并解除限制</button>
     </form>

@@ -178,6 +178,12 @@ export async function action(
       return { status: 'success' as const, message: `Unlocked IP ${clientIp}.` };
     }
 
+    if (intent === 'clear_link_lock') {
+      const shortCode = String(formData.get('shortCode') ?? '');
+      await linkPasswordsService.clearLinkLevelLock(shortCode);
+      return { status: 'success' as const, message: `Cleared distributed protection for /${shortCode.trim()}.` };
+    }
+
     return { status: 'error' as const, message: 'Unknown action.' };
   } catch (e) {
     if (e instanceof LinkPasswordValidationError) {
@@ -590,18 +596,34 @@ export default function LinkPasswordsPage({ loaderData }: RouteComponentProps<Ro
               <tbody>
                 {loaderData.lockouts.map((lock, idx) => (
                   <tr key={`${lock.clientIp}-${lock.shortCode ?? 'global'}-${idx}`} className="border-b border-lm-border/60 dark:border-dm-border/60">
-                    <td className="py-2 pr-3 font-mono">{lock.clientIp}</td>
-                    <td className="py-2 pr-3">{lock.shortCode ? `/${lock.shortCode}` : 'Global IP'}</td>
+                    <td className="py-2 pr-3 font-mono">{lock.kind === 'distributed' ? '全部来源' : lock.clientIp}</td>
+                    <td className="py-2 pr-3">
+                      {lock.kind === 'distributed'
+                        ? `分布式防爆破（整条短链） /${lock.shortCode ?? ''}`
+                        : lock.shortCode
+                          ? `/${lock.shortCode}`
+                          : 'Global IP'}
+                    </td>
                     <td className="py-2 pr-3">{lock.failCount}</td>
                     <td className="py-2 pr-3 font-mono text-xs">{lock.lockedUntil}</td>
                     <td className="py-2 text-right">
-                      <fetcher.Form method="post" className="inline">
-                        <input type="hidden" name="intent" value="unlock_ip" />
-                        <input type="hidden" name="clientIp" value={lock.clientIp} />
-                        <Button type="submit" variant="secondary" disabled={isSubmitting}>
-                          Unlock IP
-                        </Button>
-                      </fetcher.Form>
+                      {lock.kind === 'distributed' ? (
+                        <fetcher.Form method="post" className="inline">
+                          <input type="hidden" name="intent" value="clear_link_lock" />
+                          <input type="hidden" name="shortCode" value={lock.shortCode ?? ''} />
+                          <Button type="submit" variant="secondary" disabled={isSubmitting}>
+                            Clear link lock
+                          </Button>
+                        </fetcher.Form>
+                      ) : (
+                        <fetcher.Form method="post" className="inline">
+                          <input type="hidden" name="intent" value="unlock_ip" />
+                          <input type="hidden" name="clientIp" value={lock.clientIp} />
+                          <Button type="submit" variant="secondary" disabled={isSubmitting}>
+                            Unlock IP
+                          </Button>
+                        </fetcher.Form>
+                      )}
                     </td>
                   </tr>
                 ))}

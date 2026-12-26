@@ -8,7 +8,15 @@ import type {
   ShlinkRuleLike,
 } from './conditions.js';
 import type { FailureRecordResult, LockStatus, RiskConfig, RiskStore } from './risk.js';
-import { DEFAULT_RISK_CONFIG, globalScopeKey, linkScopeKey } from './risk.js';
+import {
+  DEFAULT_RISK_CONFIG,
+  LINK_GLOBAL_CLIENT_IP,
+  buildFailureResult,
+  buildLockStatus,
+  globalScopeKey,
+  linkGlobalScopeKey,
+  linkScopeKey,
+} from './risk.js';
 
 export type TurnstileConfig = {
   enabled: boolean;
@@ -56,7 +64,7 @@ export class PgGateDataStore implements GateDataStore {
       idleTimeoutMillis: 30_000,
     });
     this.#shlinkUpstreamUrl = opts.shlinkUpstreamUrl.replace(/\/+$/, '');
-    this.#riskConfig = opts.riskConfig ?? DEFAULT_RISK_CONFIG;
+    this.#riskConfig = { ...DEFAULT_RISK_CONFIG, ...opts.riskConfig };
   }
 
   async close(): Promise<void> {
@@ -169,21 +177,24 @@ export class PgGateDataStore implements GateDataStore {
   }
 
   async checkLock(clientIp: string, shortCode: string, now: Date = new Date()): Promise<LockStatus> {
-    const res = await this.#pool.query<{ locked_until: string | Date | null }>(
-      `SELECT locked_until FROM link_gate_risk_state
-       WHERE scope_key = ANY($1) AND locked_until > $2
-       ORDER BY locked_until DESC LIMIT 1`,
-      [[linkScopeKey(clientIp, shortCode), globalScopeKey(clientIp)], now],
+    const res = await this.#pool.query<{ scope_key: string; locked_until: string | Date | null }>(
+      `SELECT scope_key, locked_until FROM link_gate_risk_state
+       WHERE scope_key = ANY($1) AND locked_until > $2`,
+      [[linkScopeKey(clientIp, shortCode), globalScopeKey(clientIp), linkGlobalScopeKey(shortCode)], now],
     );
-    const lockedUntil = res.rows[0]?.locked_until ? new Date(res.rows[0].locked_until) : null;
-    if (lockedUntil && lockedUntil.getTime() > now.getTime()) {
-      return {
-        locked: true,
-        retryAfterSeconds: Math.max(1, Math.ceil((lockedUntil.getTime() - now.getTime()) / 1000)),
-        lockedUntil,
-      };
+    let ipUntil: Date | null = null;
+    let linkUntil: Date | null = null;
+    const linkKey = linkGlobalScopeKey(shortCode);
+    for (const row of res.rows) {
+      if (!row.locked_until) continue;
+      const until = new Date(row.locked_until);
+      if (row.scope_key === linkKey) {
+        if (!linkUntil || until.getTime() > linkUntil.getTime()) linkUntil = until;
+      } else if (!ipUntil || until.getTime() > ipUntil.getTime()) {
+        ipUntil = until;
+      }
     }
-    return { locked: false, retryAfterSeconds: 0, lockedUntil: null };
+    return buildLockStatus(ipUntil, linkUntil, now);
   }
 
   async #bumpScope(
@@ -227,7 +238,7 @@ export class PgGateDataStore implements GateDataStore {
   }
 
   async recordFailure(clientIp: string, shortCode: string, now: Date = new Date()): Promise<FailureRecordResult> {
-    const [perLink, global] = await Promise.all([
+    const [perLink, global, linkGlobal] = await Promise.all([
       this.#bumpScope(
         linkScopeKey(clientIp, shortCode),
         clientIp,
@@ -244,30 +255,17 @@ export class PgGateDataStore implements GateDataStore {
         this.#riskConfig.globalIpWindowMs,
         now,
       ),
+      this.#bumpScope(
+        linkGlobalScopeKey(shortCode),
+        LINK_GLOBAL_CLIENT_IP,
+        shortCode,
+        this.#riskConfig.linkGlobalMaxFails,
+        this.#riskConfig.linkGlobalWindowMs,
+        now,
+      ),
     ]);
 
-    const lockedUntil =
-      perLink.lockedUntil && global.lockedUntil
-        ? perLink.lockedUntil.getTime() >= global.lockedUntil.getTime()
-          ? perLink.lockedUntil
-          : global.lockedUntil
-        : perLink.lockedUntil ?? global.lockedUntil;
-
-    if (lockedUntil && lockedUntil.getTime() > now.getTime()) {
-      return {
-        locked: true,
-        retryAfterSeconds: Math.max(1, Math.ceil((lockedUntil.getTime() - now.getTime()) / 1000)),
-        remainingAttempts: 0,
-      };
-    }
-
-    const remainingPerLink = Math.max(0, this.#riskConfig.perLinkMaxFails - perLink.failCount);
-    const remainingGlobal = Math.max(0, this.#riskConfig.globalIpMaxFails - global.failCount);
-    return {
-      locked: false,
-      retryAfterSeconds: 0,
-      remainingAttempts: Math.min(remainingPerLink, remainingGlobal),
-    };
+    return buildFailureResult({ perLink, global, linkGlobal }, this.#riskConfig, now);
   }
 
   async clearLinkFailures(clientIp: string, shortCode: string): Promise<void> {
@@ -277,7 +275,13 @@ export class PgGateDataStore implements GateDataStore {
   }
 
   async unlockIp(clientIp: string): Promise<number> {
-    const res = await this.#pool.query(`DELETE FROM link_gate_risk_state WHERE client_ip = $1`, [clientIp]);
+    if (clientIp === LINK_GLOBAL_CLIENT_IP) {
+      return 0;
+    }
+    const res = await this.#pool.query(
+      `DELETE FROM link_gate_risk_state WHERE client_ip = $1 AND client_ip <> $2`,
+      [clientIp, LINK_GLOBAL_CLIENT_IP],
+    );
     return res.rowCount ?? 0;
   }
 }

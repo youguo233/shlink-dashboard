@@ -7,6 +7,7 @@ import { PgGateDataStore } from './db.js';
 import type { GeoLookupResult } from './mmdb.js';
 import { MmdbReader } from './mmdb.js';
 import { signChallengeToken, verifyChallengeToken, verifyLinkPassword } from './password.js';
+import { DEFAULT_RISK_CONFIG } from './risk.js';
 import { renderPasswordPage, renderRateLimitedPage, renderUnlockPage } from './templates.js';
 
 const TURNSTILE_SITEVERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
@@ -45,6 +46,76 @@ export function sanitizeReturnTo(raw: string | null | undefined): string {
     return '/';
   }
   return trimmed;
+}
+
+
+const CLEARANCE_COOKIE = 'shlink_gate_clearance';
+
+type ClearanceItem = { shortCode: string; exp: number };
+type ClearancePayload = { ip: string; items: ClearanceItem[] };
+
+function parseCookies(header: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const name = part.slice(0, eq).trim();
+    const value = part.slice(eq + 1).trim();
+    if (name) out[name] = value;
+  }
+  return out;
+}
+
+function readClearances(req: IncomingMessage, secret: string, clientIp: string, now = Date.now()): ClearanceItem[] {
+  const raw = parseCookies(typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined)[CLEARANCE_COOKIE];
+  if (!raw) return [];
+  const payload = verifyChallengeToken(raw, secret);
+  if (!payload) return [];
+  try {
+    const parsed = JSON.parse(payload) as ClearancePayload;
+    if (parsed.ip !== clientIp || !Array.isArray(parsed.items)) return [];
+    return parsed.items.filter((item) => item && typeof item.shortCode === 'string' && item.exp > now);
+  } catch {
+    return [];
+  }
+}
+
+export function hasLinkClearance(req: IncomingMessage, secret: string, clientIp: string, shortCode: string): boolean {
+  return readClearances(req, secret, clientIp).some((item) => item.shortCode === shortCode);
+}
+
+function buildClearanceCookie(
+  req: IncomingMessage,
+  secret: string,
+  clientIp: string,
+  shortCode: string,
+  ttlMs: number,
+): string {
+  const now = Date.now();
+  const items = readClearances(req, secret, clientIp, now).filter((item) => item.shortCode !== shortCode);
+  items.push({ shortCode, exp: now + ttlMs });
+  const token = signChallengeToken(JSON.stringify({ ip: clientIp, items } satisfies ClearancePayload), secret);
+  const maxAge = Math.max(1, Math.ceil(ttlMs / 1000));
+  return `${CLEARANCE_COOKIE}=${token}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function shortCodeFromReturnTo(returnTo: string): string | null {
+  const path = returnTo.split('?')[0] ?? '';
+  const match = path.match(/^\/([^/]+)\/?$/);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+function sanitizeShortCode(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const value = raw.trim().replace(/^\/+|\/+$/g, '');
+  if (!value || value.includes('/') || value.length > 255) return null;
+  return value;
 }
 
 function getClientIp(req: IncomingMessage): string {
@@ -246,12 +317,15 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
 
       if (req.method === 'GET') {
         const returnTo = sanitizeReturnTo(urlObj.searchParams.get('return_to'));
+        const shortCode =
+          sanitizeShortCode(urlObj.searchParams.get('short_code')) ?? shortCodeFromReturnTo(returnTo);
         const mathChallenge = turnstile.enabled ? undefined : createMathChallenge(deps.challengeSecret);
         sendHtml(
           res,
           200,
           renderUnlockPage({
             returnTo,
+            shortCode: shortCode ?? undefined,
             turnstileSiteKey: turnstile.enabled ? turnstile.siteKey : undefined,
             mathChallenge,
           }),
@@ -268,6 +342,7 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
           return;
         }
         const returnTo = sanitizeReturnTo(form.get('return_to'));
+        const unlockShortCode = sanitizeShortCode(form.get('short_code')) ?? shortCodeFromReturnTo(returnTo);
         let verified = false;
 
         if (turnstile.enabled) {
@@ -288,6 +363,7 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
             400,
             renderUnlockPage({
               returnTo,
+              shortCode: unlockShortCode ?? undefined,
               turnstileSiteKey: turnstile.enabled ? turnstile.siteKey : undefined,
               mathChallenge,
               error: '验证未通过，请重试。',
@@ -296,11 +372,28 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
           return;
         }
 
+        // Clear this visitor's own IP lockouts only. Never lift a link-level distributed lock.
         await deps.store.unlockIp(clientIp);
+
+        const extraHeaders: Record<string, string> = {};
+        if (unlockShortCode) {
+          const linkLock = await deps.store.checkLock(clientIp, unlockShortCode);
+          if (linkLock.linkLocked) {
+            extraHeaders['Set-Cookie'] = buildClearanceCookie(
+              req,
+              deps.challengeSecret,
+              clientIp,
+              unlockShortCode,
+              DEFAULT_RISK_CONFIG.lockDurationMs,
+            );
+          }
+        }
+
         if (returnTo && returnTo !== '/') {
           res.writeHead(303, {
             Location: returnTo,
             'Cache-Control': 'no-store, private',
+            ...extraHeaders,
           });
           res.end();
           return;
@@ -369,8 +462,10 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
     const browser = isBrowserRequest(req);
     const lockStatus = await deps.store.checkLock(clientIp, shortCode);
     const unlockRelUrl = `/__gate/unlock?return_to=${encodeURIComponent(cleanTargetPath)}`;
+    const linkUnlockRelUrl = `/__gate/unlock?return_to=${encodeURIComponent(cleanTargetPath)}&short_code=${encodeURIComponent(shortCode)}`;
+    const cleared = hasLinkClearance(req, deps.challengeSecret, clientIp, shortCode);
 
-    if (lockStatus.locked) {
+    if (lockStatus.ipLocked) {
       if (browser) {
         sendHtml(
           res,
@@ -393,6 +488,35 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
             unlock_url: `${buildPublicOrigin(req)}${unlockRelUrl}`,
           },
           { 'Retry-After': String(lockStatus.retryAfterSeconds) },
+        );
+      }
+      return;
+    }
+
+    if (lockStatus.linkLocked && !cleared) {
+      if (browser) {
+        sendHtml(
+          res,
+          429,
+          renderRateLimitedPage({
+            shortCode,
+            retryAfterSeconds: lockStatus.linkRetryAfterSeconds,
+            unlockUrl: linkUnlockRelUrl,
+            distributed: true,
+          }),
+          { 'Retry-After': String(lockStatus.linkRetryAfterSeconds) },
+        );
+      } else {
+        sendJson(
+          res,
+          429,
+          {
+            error: 'link_rate_limited',
+            message: '该短链接因分布式尝试过多已临时加强保护，请完成验证后继续。',
+            retry_after: lockStatus.linkRetryAfterSeconds,
+            unlock_url: `${buildPublicOrigin(req)}${linkUnlockRelUrl}`,
+          },
+          { 'Retry-After': String(lockStatus.linkRetryAfterSeconds) },
         );
       }
       return;
@@ -458,7 +582,10 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
 
     // 9. Wrong password -> record failure & check if newly locked
     const failRes = await deps.store.recordFailure(clientIp, shortCode);
-    if (failRes.locked) {
+    const blockedByLink = failRes.linkLocked && !cleared;
+    if (failRes.ipLocked || blockedByLink) {
+      const distributedOnly = blockedByLink && !failRes.ipLocked;
+      const unlockTarget = distributedOnly ? linkUnlockRelUrl : unlockRelUrl;
       if (browser) {
         sendHtml(
           res,
@@ -466,7 +593,8 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
           renderRateLimitedPage({
             shortCode,
             retryAfterSeconds: failRes.retryAfterSeconds,
-            unlockUrl: unlockRelUrl,
+            unlockUrl: unlockTarget,
+            distributed: distributedOnly,
           }),
           { 'Retry-After': String(failRes.retryAfterSeconds) },
         );
@@ -474,12 +602,19 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
         sendJson(
           res,
           429,
-          {
-            error: 'rate_limited',
-            message: '尝试次数过多，当前 IP 已被临时限制，请完成验证后解除。',
-            retry_after: failRes.retryAfterSeconds,
-            unlock_url: `${buildPublicOrigin(req)}${unlockRelUrl}`,
-          },
+          distributedOnly
+            ? {
+                error: 'link_rate_limited',
+                message: '该短链接因分布式尝试过多已临时加强保护，请完成验证后继续。',
+                retry_after: failRes.retryAfterSeconds,
+                unlock_url: `${buildPublicOrigin(req)}${unlockTarget}`,
+              }
+            : {
+                error: 'rate_limited',
+                message: '尝试次数过多，当前 IP 已被临时限制，请完成验证后解除。',
+                retry_after: failRes.retryAfterSeconds,
+                unlock_url: `${buildPublicOrigin(req)}${unlockTarget}`,
+              },
           { 'Retry-After': String(failRes.retryAfterSeconds) },
         );
       }
