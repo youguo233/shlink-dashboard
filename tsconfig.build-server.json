@@ -1,6 +1,6 @@
 {
   "extends": "./tsconfig.json",
-  "include": ["./server.ts"],
+  "include": ["./server.ts", "./gate/**/*.ts"],
   "compilerOptions": {
     "noEmit": false,
     "outDir": "./build"

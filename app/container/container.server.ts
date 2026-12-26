@@ -6,6 +6,7 @@ import { AuthHelper } from '../auth/auth-helper.server';
 import { createAuthenticator } from '../auth/auth.server';
 import { createSessionStorage } from '../auth/session.server';
 import { createEntityManager, createMigrator, createORM } from '../db/db.server';
+import { LinkPasswordsService } from '../link-passwords/LinkPasswordsService.server';
 import { createPasskeysRepository, PasskeysRepository } from '../passkeys/PasskeysRepository.server';
 import { PasskeysService } from '../passkeys/PasskeysService.server';
 import { createServersRepository, ServersRepository } from '../servers/ServersRepository.server';
@@ -28,6 +29,7 @@ bottle.serviceFactory(ServersRepository.name, createServersRepository, 'em');
 bottle.service(TagsService.name, TagsService, 'em', ServersService.name);
 bottle.service(SettingsService.name, SettingsService, 'em');
 bottle.service(TurnstileService.name, TurnstileService, 'em');
+bottle.service(LinkPasswordsService.name, LinkPasswordsService, 'em');
 
 bottle.service(UsersService.name, UsersService, UsersRepository.name);
 bottle.serviceFactory(UsersRepository.name, createUsersRepository, 'em');

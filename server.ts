@@ -1,5 +1,6 @@
 import { createRequestHandler } from '@react-router/express';
 import express from 'express';
+import { startGateServer } from './gate/index.js';
 
 const { NODE_ENV, SHLINK_DASHBOARD_PORT = '3005', SHLINK_DASHBOARD_TRUST_PROXY } = process.env;
 const isProd = NODE_ENV === 'production';
@@ -40,3 +41,5 @@ app.all('*splat', createRequestHandler({ build }));
 
 const port = Number(SHLINK_DASHBOARD_PORT);
 app.listen(port, () => console.log(`App listening on http://localhost:${port}`));
+
+startGateServer();

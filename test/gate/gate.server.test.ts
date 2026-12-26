@@ -1,0 +1,325 @@
+import http from 'node:http';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  evaluateCondition,
+  matchIpPattern,
+  normalizeClientIp,
+  shouldRequirePassword,
+} from '../../gate/conditions';
+import type { GateDataStore, TurnstileConfig } from '../../gate/db';
+import { createGateHandler, isBrowserRequest, sanitizeReturnTo } from '../../gate/index';
+import { hashLinkPassword, verifyLinkPassword } from '../../gate/password';
+import { MemoryRiskStore } from '../../gate/risk';
+
+describe('gate/password', () => {
+  it('hashes with random salt and verifies securely', () => {
+    const h1 = hashLinkPassword('secret123');
+    const h2 = hashLinkPassword('secret123');
+    expect(h1).not.toBe(h2);
+    expect(h1.startsWith('scrypt$')).toBe(true);
+    expect(verifyLinkPassword('secret123', h1)).toBe(true);
+    expect(verifyLinkPassword('wrong', h1)).toBe(false);
+    expect(verifyLinkPassword('secret123', 'invalid-hash')).toBe(false);
+  });
+});
+
+describe('gate/conditions', () => {
+  it('matches exact IP, CIDR, wildcard, and IPv6', () => {
+    expect(normalizeClientIp('::ffff:1.2.3.4')).toBe('1.2.3.4');
+    expect(matchIpPattern('1.2.3.4', '1.2.3.4')).toBe(true);
+    expect(matchIpPattern('1.2.3.4', '1.2.3.0/24')).toBe(true);
+    expect(matchIpPattern('1.2.4.4', '1.2.3.0/24')).toBe(false);
+    expect(matchIpPattern('1.2.3.99', '1.2.3.*')).toBe(true);
+    expect(matchIpPattern('2001:db8::1', '2001:db8::/32')).toBe(true);
+    expect(matchIpPattern('2001:db9::1', '2001:db8::/32')).toBe(false);
+  });
+
+  it('evaluates geo, device, query, and linked Shlink redirect rules', () => {
+    const ctx = {
+      clientIp: '114.114.114.114',
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/120.0.0.0 Safari/537.36',
+      acceptLanguage: 'zh-CN,zh;q=0.9',
+      searchParams: new URLSearchParams('src=internal'),
+      geoLookup: () => ({ countryCode: 'CN', cityName: 'Beijing' }),
+    };
+
+    expect(evaluateCondition({ type: 'geolocation-country-code', matchValue: 'CN' }, ctx)).toBe(true);
+    expect(evaluateCondition({ type: 'geolocation-country-code', matchValue: 'US' }, ctx)).toBe(false);
+    expect(evaluateCondition({ type: 'device', matchValue: 'desktop' }, ctx)).toBe(true);
+    expect(evaluateCondition({ type: 'query-param', matchKey: 'src', matchValue: 'internal' }, ctx)).toBe(true);
+
+    // require_on_match
+    expect(
+      shouldRequirePassword(
+        {
+          enabled: true,
+          mode: 'require_on_match',
+          conditionSource: 'custom',
+          matchLogic: 'all',
+          conditions: [{ type: 'geolocation-country-code', matchValue: 'CN' }],
+          shlinkRulePriority: null,
+        },
+        ctx,
+      ),
+    ).toBe(true);
+
+    // bypass_on_match
+    expect(
+      shouldRequirePassword(
+        {
+          enabled: true,
+          mode: 'bypass_on_match',
+          conditionSource: 'custom',
+          matchLogic: 'all',
+          conditions: [{ type: 'geolocation-country-code', matchValue: 'CN' }],
+          shlinkRulePriority: null,
+        },
+        ctx,
+      ),
+    ).toBe(false);
+
+    // shlink_rule link
+    expect(
+      shouldRequirePassword(
+        {
+          enabled: true,
+          mode: 'require_on_match',
+          conditionSource: 'shlink_rule',
+          matchLogic: 'all',
+          conditions: [],
+          shlinkRulePriority: 1,
+        },
+        ctx,
+        [
+          {
+            priority: 1,
+            longUrl: 'https://example.com/cn',
+            conditions: [{ type: 'geolocation-country-code', matchValue: 'CN' }],
+          },
+        ],
+      ),
+    ).toBe(true);
+  });
+});
+
+describe('gate HTTP handler end-to-end', () => {
+  let upstreamServer: http.Server;
+  let gateServer: http.Server;
+  let gateUrl = '';
+  let lastUpstreamUrl = '';
+  let lastUpstreamHeaders: http.IncomingHttpHeaders = {};
+  let turnstileConfig: TurnstileConfig = { enabled: false, siteKey: '', secretKey: '' };
+
+  const risk = new MemoryRiskStore({
+    perLinkMaxFails: 3,
+    perLinkWindowMs: 60_000,
+    globalIpMaxFails: 10,
+    globalIpWindowMs: 60_000,
+    lockDurationMs: 60_000,
+  });
+
+  const secretHash = hashLinkPassword('my-pass');
+
+  const store: GateDataStore = {
+    async getActiveRule(shortCode) {
+      if (shortCode === 'protected') {
+        return {
+          shortCode: 'protected',
+          enabled: true,
+          passwordHash: secretHash,
+          mode: 'always',
+          conditionSource: 'none',
+          matchLogic: 'all',
+          conditions: [],
+          shlinkRulePriority: null,
+          hint: '测试提示',
+        };
+      }
+      if (shortCode === 'cond-cn') {
+        return {
+          shortCode: 'cond-cn',
+          enabled: true,
+          passwordHash: secretHash,
+          mode: 'require_on_match',
+          conditionSource: 'custom',
+          matchLogic: 'all',
+          conditions: [{ type: 'geolocation-country-code', matchValue: 'CN' }],
+          shlinkRulePriority: null,
+          hint: '',
+        };
+      }
+      return null;
+    },
+    async getTurnstileConfig() {
+      return turnstileConfig;
+    },
+    async getShlinkRedirectRules() {
+      return [];
+    },
+    checkLock: (ip, sc, now) => risk.checkLock(ip, sc, now),
+    recordFailure: (ip, sc, now) => risk.recordFailure(ip, sc, now),
+    clearLinkFailures: (ip, sc) => risk.clearLinkFailures(ip, sc),
+    unlockIp: (ip) => risk.unlockIp(ip),
+    async close() {},
+  };
+
+  beforeAll(async () => {
+    upstreamServer = http.createServer((req, res) => {
+      lastUpstreamUrl = req.url || '';
+      lastUpstreamHeaders = req.headers;
+      res.writeHead(302, { Location: 'https://target.example.com/dest' });
+      res.end();
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+    const upstreamAddr = upstreamServer.address();
+    const upstreamPort = typeof upstreamAddr === 'object' && upstreamAddr ? upstreamAddr.port : 0;
+
+    const handler = createGateHandler({
+      store,
+      upstreamUrl: `http://127.0.0.1:${upstreamPort}`,
+      challengeSecret: 'test-secret',
+      geoLookup: (ip) => (ip === '114.114.114.114' ? { countryCode: 'CN' } : { countryCode: 'US' }),
+      verifyTurnstile: async (_s, token) => token === 'valid-ts-token',
+    });
+
+    gateServer = http.createServer((req, res) => {
+      handler(req, res);
+    });
+    await new Promise<void>((r) => gateServer.listen(0, '127.0.0.1', r));
+    const gateAddr = gateServer.address();
+    const gatePort = typeof gateAddr === 'object' && gateAddr ? gateAddr.port : 0;
+    gateUrl = `http://127.0.0.1:${gatePort}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((r) => gateServer.close(() => r()));
+    await new Promise<void>((r) => upstreamServer.close(() => r()));
+  });
+
+  it('passes unprotected short links through transparently', async () => {
+    const resp = await fetch(`${gateUrl}/open?foo=bar`, { redirect: 'manual' });
+    expect(resp.status).toBe(302);
+    expect(resp.headers.get('location')).toBe('https://target.example.com/dest');
+    expect(lastUpstreamUrl).toBe('/open?foo=bar');
+  });
+
+  it('returns 401 HTML for browser and 401 JSON for API when password is missing', async () => {
+    const browserResp = await fetch(`${gateUrl}/protected`, {
+      headers: { Accept: 'text/html,application/xhtml+xml' },
+      redirect: 'manual',
+    });
+    expect(browserResp.status).toBe(401);
+    expect(browserResp.headers.get('content-type')).toContain('text/html');
+    expect(browserResp.headers.get('cache-control')).toContain('no-store');
+    const html = await browserResp.text();
+    expect(html).toContain('请输入访问密码');
+    expect(html).toContain('测试提示');
+
+    const apiResp = await fetch(`${gateUrl}/protected`, {
+      headers: { Accept: 'application/json' },
+      redirect: 'manual',
+    });
+    expect(apiResp.status).toBe(401);
+    const json = (await apiResp.json()) as { error: string; accepted_methods: { query_param: string } };
+    expect(json.error).toBe('password_required');
+    expect(json.accepted_methods.query_param).toBe('pwd');
+  });
+
+  it('accepts ?pwd= (stripping pwd before upstream), X-Link-Password header, and form POST', async () => {
+    const qResp = await fetch(`${gateUrl}/protected?pwd=my-pass&keep=1`, { redirect: 'manual' });
+    expect(qResp.status).toBe(302);
+    expect(qResp.headers.get('cache-control')).toContain('no-store');
+    expect(lastUpstreamUrl).toBe('/protected?keep=1');
+
+    const hResp = await fetch(`${gateUrl}/protected`, {
+      headers: { 'X-Link-Password': 'my-pass' },
+      redirect: 'manual',
+    });
+    expect(hResp.status).toBe(302);
+    expect(lastUpstreamHeaders['x-link-password']).toBeUndefined();
+
+    const postResp = await fetch(`${gateUrl}/protected`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'text/html' },
+      body: 'pwd=my-pass',
+      redirect: 'manual',
+    });
+    expect(postResp.status).toBe(302);
+  });
+
+  it('enforces conditional rules based on GeoIP', async () => {
+    const usResp = await fetch(`${gateUrl}/cond-cn`, {
+      headers: { 'X-Real-IP': '8.8.8.8', Accept: 'application/json' },
+      redirect: 'manual',
+    });
+    expect(usResp.status).toBe(302);
+
+    const cnResp = await fetch(`${gateUrl}/cond-cn`, {
+      headers: { 'X-Real-IP': '114.114.114.114', Accept: 'application/json' },
+      redirect: 'manual',
+    });
+    expect(cnResp.status).toBe(401);
+  });
+
+  it('locks IP after repeated failures and unlocks via CAPTCHA', async () => {
+    const ip = '203.0.113.55';
+    for (let i = 0; i < 2; i++) {
+      const r = await fetch(`${gateUrl}/protected?pwd=bad`, {
+        headers: { 'X-Real-IP': ip, Accept: 'application/json' },
+        redirect: 'manual',
+      });
+      expect(r.status).toBe(401);
+    }
+
+    // 3rd failure triggers lockout -> 429
+    const lockedJson = await fetch(`${gateUrl}/protected?pwd=bad`, {
+      headers: { 'X-Real-IP': ip, Accept: 'application/json' },
+      redirect: 'manual',
+    });
+    expect(lockedJson.status).toBe(429);
+    const body = (await lockedJson.json()) as { error: string; unlock_url: string };
+    expect(body.error).toBe('rate_limited');
+    expect(body.unlock_url).toContain('/__gate/unlock');
+
+    // Browser sees 429 HTML
+    const lockedHtml = await fetch(`${gateUrl}/protected`, {
+      headers: { 'X-Real-IP': ip, Accept: 'text/html' },
+      redirect: 'manual',
+    });
+    expect(lockedHtml.status).toBe(429);
+    expect(await lockedHtml.text()).toContain('/__gate/unlock');
+
+    // Unlock using Turnstile
+    turnstileConfig = { enabled: true, siteKey: 'site-123', secretKey: 'sec-123' };
+    const unlockPage = await fetch(`${gateUrl}/__gate/unlock?return_to=%2Fprotected`, {
+      headers: { 'X-Real-IP': ip },
+    });
+    expect(unlockPage.status).toBe(200);
+    expect(await unlockPage.text()).toContain('site-123');
+
+    const unlockSubmit = await fetch(`${gateUrl}/__gate/unlock`, {
+      method: 'POST',
+      headers: { 'X-Real-IP': ip, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'return_to=%2Fprotected&cf-turnstile-response=valid-ts-token',
+      redirect: 'manual',
+    });
+    expect(unlockSubmit.status).toBe(303);
+    expect(unlockSubmit.headers.get('location')).toBe('/protected');
+
+    // Now IP is unlocked and valid password succeeds!
+    const afterUnlock = await fetch(`${gateUrl}/protected?pwd=my-pass`, {
+      headers: { 'X-Real-IP': ip },
+      redirect: 'manual',
+    });
+    expect(afterUnlock.status).toBe(302);
+  });
+
+  it('sanitizes return_to and detects browser vs API requests', () => {
+    expect(sanitizeReturnTo('/abc?x=1')).toBe('/abc?x=1');
+    expect(sanitizeReturnTo('https://evil.com')).toBe('/');
+    expect(sanitizeReturnTo('//evil.com')).toBe('/');
+    expect(isBrowserRequest({ headers: { accept: 'text/html,*/*' } } as http.IncomingMessage)).toBe(true);
+    expect(isBrowserRequest({ headers: { accept: 'application/json,text/html' } } as http.IncomingMessage)).toBe(false);
+    expect(isBrowserRequest({ headers: { accept: '*/*' } } as http.IncomingMessage)).toBe(false);
+  });
+});

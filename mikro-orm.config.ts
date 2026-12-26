@@ -1,4 +1,6 @@
 import type { Options } from '@mikro-orm/core';
+import { LinkGateRiskState } from './app/entities/LinkGateRiskState';
+import { LinkPasswordRule } from './app/entities/LinkPasswordRule';
 import { Server } from './app/entities/Server';
 import { Settings } from './app/entities/Settings';
 import { Tag } from './app/entities/Tag';
@@ -13,7 +15,7 @@ const isProduction = isProd();
 async function resolveOptions(): Promise<Partial<Options>> {
   return {
     ...baseConfig,
-    entities: [User, Settings, Server, Tag, WebAuthnCredential, TurnstileSettings],
+    entities: [User, Settings, Server, Tag, WebAuthnCredential, TurnstileSettings, LinkPasswordRule, LinkGateRiskState],
     debug: !isProduction,
   } satisfies Partial<Options>;
 }

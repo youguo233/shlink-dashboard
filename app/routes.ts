@@ -43,6 +43,7 @@ export default [
     'routes/security/manage-security.tsx',
     prefix('/manage-security', [
       route('turnstile', './routes/security/turnstile-settings.tsx'),
+      route('link-passwords', './routes/security/link-passwords.tsx'),
     ]),
   ),
 
