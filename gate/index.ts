@@ -239,6 +239,7 @@ function proxyToShlink(
         lower === 'transfer-encoding' ||
         lower === 'x-link-password' ||
         lower === 'x-short-link-password' ||
+        lower === 'x-gate-bypass-token' ||
         (opts.forceGet && (lower === 'content-length' || lower === 'content-type'))
       ) {
         continue;
@@ -374,19 +375,21 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
 
         // Clear this visitor's own IP lockouts only. Never lift a link-level distributed lock.
         await deps.store.unlockIp(clientIp);
+        await deps.store.grantTempWhitelist(
+          clientIp,
+          unlockShortCode,
+          DEFAULT_RISK_CONFIG.lockDurationMs,
+        );
 
         const extraHeaders: Record<string, string> = {};
         if (unlockShortCode) {
-          const linkLock = await deps.store.checkLock(clientIp, unlockShortCode);
-          if (linkLock.linkLocked) {
-            extraHeaders['Set-Cookie'] = buildClearanceCookie(
-              req,
-              deps.challengeSecret,
-              clientIp,
-              unlockShortCode,
-              DEFAULT_RISK_CONFIG.lockDurationMs,
-            );
-          }
+          extraHeaders['Set-Cookie'] = buildClearanceCookie(
+            req,
+            deps.challengeSecret,
+            clientIp,
+            unlockShortCode,
+            DEFAULT_RISK_CONFIG.lockDurationMs,
+          );
         }
 
         if (returnTo && returnTo !== '/') {
@@ -463,9 +466,12 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
     const lockStatus = await deps.store.checkLock(clientIp, shortCode);
     const unlockRelUrl = `/__gate/unlock?return_to=${encodeURIComponent(cleanTargetPath)}`;
     const linkUnlockRelUrl = `/__gate/unlock?return_to=${encodeURIComponent(cleanTargetPath)}&short_code=${encodeURIComponent(shortCode)}`;
-    const cleared = hasLinkClearance(req, deps.challengeSecret, clientIp, shortCode);
+    const bypassToken =
+      typeof req.headers['x-gate-bypass-token'] === 'string' ? req.headers['x-gate-bypass-token'] : null;
+    const riskBypassed = await deps.store.isRiskBypassed(clientIp, shortCode, bypassToken);
+    const cleared = riskBypassed || hasLinkClearance(req, deps.challengeSecret, clientIp, shortCode);
 
-    if (lockStatus.ipLocked) {
+    if (!riskBypassed && lockStatus.ipLocked) {
       if (browser) {
         sendHtml(
           res,
@@ -493,7 +499,7 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
       return;
     }
 
-    if (lockStatus.linkLocked && !cleared) {
+    if (!riskBypassed && lockStatus.linkLocked && !cleared) {
       if (browser) {
         sendHtml(
           res,
@@ -581,6 +587,31 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
     }
 
     // 9. Wrong password -> record failure & check if newly locked
+    if (riskBypassed) {
+      if (browser) {
+        sendHtml(
+          res,
+          401,
+          renderPasswordPage({
+            shortCode,
+            hint: rule.hint,
+            error: '密码错误，请重试。',
+            actionUrl: cleanTargetPath,
+          }),
+        );
+      } else {
+        sendJson(res, 401, {
+          error: 'invalid_password',
+          message: '密码错误。',
+          accepted_methods: {
+            query_param: 'pwd',
+            headers: ['X-Link-Password', 'X-Short-Link-Password'],
+          },
+        });
+      }
+      return;
+    }
+
     const failRes = await deps.store.recordFailure(clientIp, shortCode);
     const blockedByLink = failRes.linkLocked && !cleared;
     if (failRes.ipLocked || blockedByLink) {

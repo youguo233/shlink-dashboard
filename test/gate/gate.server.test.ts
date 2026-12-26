@@ -160,6 +160,8 @@ describe('gate HTTP handler end-to-end', () => {
     recordFailure: (ip, sc, now) => risk.recordFailure(ip, sc, now),
     clearLinkFailures: (ip, sc) => risk.clearLinkFailures(ip, sc),
     unlockIp: (ip) => risk.unlockIp(ip),
+    async isRiskBypassed() { return false; },
+    async grantTempWhitelist() {},
     async close() {},
   };
 

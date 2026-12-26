@@ -1,4 +1,6 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { Pool } from 'pg';
+import { matchIpPattern } from './conditions.js';
 import type {
   ConditionSource,
   GateCondition,
@@ -28,7 +30,24 @@ export interface GateDataStore extends RiskStore {
   getActiveRule(shortCode: string): Promise<LinkPasswordRuleConfig | null>;
   getTurnstileConfig(): Promise<TurnstileConfig>;
   getShlinkRedirectRules(shortCode: string): Promise<ShlinkRuleLike[]>;
+  /** True when this request may skip rate-limit blocking and failure accounting, but not password checks. */
+  isRiskBypassed(clientIp: string, shortCode: string, bypassToken: string | null): Promise<boolean>;
+  grantTempWhitelist(clientIp: string, shortCode: string | null, ttlMs: number, now?: Date): Promise<void>;
   close(): Promise<void>;
+}
+
+export function hashBypassToken(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+export function bypassTokenMatches(token: string, storedHash: string): boolean {
+  const actual = Buffer.from(hashBypassToken(token), 'hex');
+  const expected = Buffer.from(storedHash, 'hex');
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+export function tempWhitelistScopeKey(clientIp: string, shortCode: string | null): string {
+  return shortCode ? `temp:${clientIp}:${shortCode}` : `temp:${clientIp}:*`;
 }
 
 type ShlinkRulesCacheEntry = {
@@ -69,6 +88,40 @@ export class PgGateDataStore implements GateDataStore {
 
   async close(): Promise<void> {
     await this.#pool.end();
+  }
+
+  async grantTempWhitelist(
+    clientIp: string,
+    shortCode: string | null,
+    ttlMs: number,
+    now: Date = new Date(),
+  ): Promise<void> {
+    const expires = new Date(now.getTime() + ttlMs);
+    await this.#pool.query(
+      `INSERT INTO link_gate_temp_whitelist (scope_key, client_ip, short_code, expires_at, created_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (scope_key) DO UPDATE SET expires_at = EXCLUDED.expires_at, created_at = EXCLUDED.created_at`,
+      [tempWhitelistScopeKey(clientIp, shortCode), clientIp, shortCode, expires, now],
+    );
+  }
+
+  async isRiskBypassed(clientIp: string, shortCode: string, bypassToken: string | null): Promise<boolean> {
+    const now = new Date();
+    const temp = await this.#pool.query(
+      `SELECT 1 FROM link_gate_temp_whitelist
+       WHERE scope_key = ANY($1) AND expires_at > $2
+       LIMIT 1`,
+      [[tempWhitelistScopeKey(clientIp, shortCode), tempWhitelistScopeKey(clientIp, null)], now],
+    );
+    if ((temp.rowCount ?? 0) > 0) return true;
+
+    const cidrs = await this.#pool.query<{ cidr: string }>(`SELECT cidr FROM link_gate_ip_whitelist`);
+    if (cidrs.rows.some((row) => matchIpPattern(clientIp, row.cidr))) return true;
+
+    const token = bypassToken?.trim() ?? '';
+    if (!token) return false;
+    const tokens = await this.#pool.query<{ token_hash: string }>(`SELECT token_hash FROM link_gate_bypass_tokens`);
+    return tokens.rows.some((row) => bypassTokenMatches(token, row.token_hash));
   }
 
   async getActiveRule(shortCode: string): Promise<LinkPasswordRuleConfig | null> {

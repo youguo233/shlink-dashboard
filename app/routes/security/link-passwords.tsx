@@ -104,13 +104,15 @@ export async function loader(
   serversRepo: ServersRepository = serverContainer[ServersRepository.name],
   apiClientBuilder: ApiClientBuilder = serverContainer.apiClientBuilder,
 ) {
-  const [rules, lockouts, shortUrls] = await Promise.all([
+  const [rules, lockouts, shortUrls, ipWhitelist, bypassTokens] = await Promise.all([
     linkPasswordsService.listRules(),
     linkPasswordsService.listActiveLockouts(),
     fetchShortUrlOptions(serversRepo, apiClientBuilder),
+    linkPasswordsService.listIpWhitelist(),
+    linkPasswordsService.listBypassTokens(),
   ]);
 
-  return { rules, lockouts, shortUrls };
+  return { rules, lockouts, shortUrls, ipWhitelist, bypassTokens };
 }
 
 export async function action(
@@ -176,6 +178,36 @@ export async function action(
       const clientIp = String(formData.get('clientIp') ?? '');
       await linkPasswordsService.unlockIp(clientIp);
       return { status: 'success' as const, message: `Unlocked IP ${clientIp}.` };
+    }
+
+    if (intent === 'add_ip_whitelist') {
+      await linkPasswordsService.addIpWhitelist(
+        String(formData.get('cidr') ?? ''),
+        String(formData.get('note') ?? ''),
+      );
+      return { status: 'success' as const, message: 'Whitelist IP/CIDR added.' };
+    }
+
+    if (intent === 'delete_ip_whitelist') {
+      await linkPasswordsService.deleteIpWhitelist(String(formData.get('id') ?? ''));
+      return { status: 'success' as const, message: 'Whitelist IP/CIDR removed.' };
+    }
+
+    if (intent === 'create_bypass_token') {
+      const token = await linkPasswordsService.createBypassToken(
+        String(formData.get('label') ?? ''),
+        String(formData.get('token') ?? ''),
+      );
+      return {
+        status: 'success' as const,
+        message: 'Bypass token created. Copy it now; it will not be shown again.',
+        createdToken: token,
+      };
+    }
+
+    if (intent === 'delete_bypass_token') {
+      await linkPasswordsService.deleteBypassToken(String(formData.get('id') ?? ''));
+      return { status: 'success' as const, message: 'Bypass token revoked.' };
     }
 
     if (intent === 'clear_link_lock') {
@@ -576,6 +608,80 @@ export default function LinkPasswordsPage({ loaderData }: RouteComponentProps<Ro
             </table>
           </div>
         )}
+      </SimpleCard>
+
+
+      <SimpleCard title="风控白名单" bodyClassName="flex flex-col gap-y-5">
+        <p className="text-sm opacity-80">
+          Whitelisted IPs/CIDRs and requests carrying a valid <code>X-Gate-Bypass-Token</code> skip anti-brute-force
+          lockouts (per-IP and distributed link-level). The short-link password is still required and verified.
+          Failed passwords from these requests are not counted toward lockouts.
+        </p>
+
+        {fetcher.data && 'createdToken' in fetcher.data && fetcher.data.createdToken && (
+          <div className="p-3 rounded-md bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-sm">
+            <div className="font-medium mb-1">New bypass token (shown once)</div>
+            <code className="break-all">{fetcher.data.createdToken}</code>
+          </div>
+        )}
+
+        <div className="flex flex-col gap-y-3">
+          <h3 className="text-sm font-medium">Whitelisted IPs / CIDRs</h3>
+          <fetcher.Form method="post" className="flex flex-wrap items-end gap-2">
+            <input type="hidden" name="intent" value="add_ip_whitelist" />
+            <LabelledInput label="IP or CIDR" name="cidr" placeholder="203.0.113.10 or 203.0.113.0/24" required />
+            <LabelledInput label="Note" name="note" placeholder="optional" />
+            <Button type="submit" disabled={isSubmitting}>Add</Button>
+          </fetcher.Form>
+          {loaderData.ipWhitelist.length === 0 ? (
+            <p className="text-sm opacity-70">No whitelisted IPs.</p>
+          ) : (
+            <ul className="flex flex-col gap-2">
+              {loaderData.ipWhitelist.map((row) => (
+                <li key={row.id} className="flex items-center justify-between gap-3 text-sm">
+                  <span>
+                    <code>{row.cidr}</code>
+                    {row.note ? <span className="opacity-70"> — {row.note}</span> : null}
+                  </span>
+                  <fetcher.Form method="post">
+                    <input type="hidden" name="intent" value="delete_ip_whitelist" />
+                    <input type="hidden" name="id" value={row.id} />
+                    <Button type="submit" variant="danger" disabled={isSubmitting}>Delete</Button>
+                  </fetcher.Form>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="flex flex-col gap-y-3">
+          <h3 className="text-sm font-medium">Backend bypass tokens</h3>
+          <fetcher.Form method="post" className="flex flex-wrap items-end gap-2">
+            <input type="hidden" name="intent" value="create_bypass_token" />
+            <LabelledInput label="Label" name="label" placeholder="optional" />
+            <LabelledInput label="Token (leave blank to generate)" name="token" placeholder="optional custom token" autoComplete="off" />
+            <Button type="submit" disabled={isSubmitting}>Create token</Button>
+          </fetcher.Form>
+          {loaderData.bypassTokens.length === 0 ? (
+            <p className="text-sm opacity-70">No bypass tokens.</p>
+          ) : (
+            <ul className="flex flex-col gap-2">
+              {loaderData.bypassTokens.map((row) => (
+                <li key={row.id} className="flex items-center justify-between gap-3 text-sm">
+                  <span>
+                    <code>{row.tokenPrefix}…</code>
+                    {row.label ? <span className="opacity-70"> — {row.label}</span> : null}
+                  </span>
+                  <fetcher.Form method="post">
+                    <input type="hidden" name="intent" value="delete_bypass_token" />
+                    <input type="hidden" name="id" value={row.id} />
+                    <Button type="submit" variant="danger" disabled={isSubmitting}>Revoke</Button>
+                  </fetcher.Form>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       </SimpleCard>
 
       <SimpleCard title={`Active Anti-Brute-Force Lockouts (${loaderData.lockouts.length})`}>

@@ -1,6 +1,10 @@
 import type { EntityManager } from '@mikro-orm/core';
 import type { ConditionSource, GateCondition, GateMode, MatchLogic } from '../../gate/conditions';
+import { randomBytes } from 'node:crypto';
+import { hashBypassToken } from '../../gate/db';
+import { matchIpPattern } from '../../gate/conditions';
 import { hashLinkPassword } from '../../gate/password';
+import { LinkGateBypassToken, LinkGateIpWhitelist } from '../entities/LinkGateWhitelist';
 import { LinkGateRiskState } from '../entities/LinkGateRiskState';
 import { LinkPasswordRule } from '../entities/LinkPasswordRule';
 
@@ -218,6 +222,68 @@ export class LinkPasswordsService {
     const ip = clientIp.trim();
     if (!ip || ip === '__all__') return 0;
     return this.#em.nativeDelete(LinkGateRiskState, { clientIp: ip });
+  }
+
+  async listIpWhitelist(): Promise<Array<{ id: string; cidr: string; note: string }>> {
+    const rows = await this.#em.find(LinkGateIpWhitelist, {}, { orderBy: { createdAt: 'DESC' } });
+    return rows.map((r) => ({ id: r.id, cidr: r.cidr, note: r.note }));
+  }
+
+  async addIpWhitelist(cidrRaw: string, noteRaw: string): Promise<void> {
+    const cidr = cidrRaw.trim();
+    if (!cidr) throw new LinkPasswordValidationError('IP or CIDR is required.');
+    // Validate by matching the pattern against itself when it is a concrete address,
+    // and reject obviously invalid values.
+    const probe = cidr.includes('/') ? cidr.split('/')[0] : cidr.replace(/\*/g, '0');
+    if (!matchIpPattern(probe, cidr) && !/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(cidr)) {
+      throw new LinkPasswordValidationError('Enter a valid IP address or CIDR.');
+    }
+    const existing = await this.#em.findOne(LinkGateIpWhitelist, { cidr });
+    if (existing) throw new LinkPasswordValidationError('This IP or CIDR is already whitelisted.');
+    const row = this.#em.create(LinkGateIpWhitelist, {
+      cidr,
+      note: noteRaw.trim().slice(0, 255),
+      createdAt: new Date(),
+    });
+    await this.#em.persist(row).flush();
+  }
+
+  async deleteIpWhitelist(id: string): Promise<void> {
+    const row = await this.#em.findOne(LinkGateIpWhitelist, { id });
+    if (row) await this.#em.remove(row).flush();
+  }
+
+  async listBypassTokens(): Promise<Array<{ id: string; tokenPrefix: string; label: string; createdAt: string }>> {
+    const rows = await this.#em.find(LinkGateBypassToken, {}, { orderBy: { createdAt: 'DESC' } });
+    return rows.map((r) => ({
+      id: r.id,
+      tokenPrefix: r.tokenPrefix,
+      label: r.label,
+      createdAt: r.createdAt.toISOString(),
+    }));
+  }
+
+  async createBypassToken(labelRaw: string, providedToken?: string): Promise<string> {
+    const token = providedToken?.trim() || randomBytes(24).toString('base64url');
+    if (token.length < 16) {
+      throw new LinkPasswordValidationError('Bypass token must be at least 16 characters.');
+    }
+    const tokenHash = hashBypassToken(token);
+    const existing = await this.#em.findOne(LinkGateBypassToken, { tokenHash });
+    if (existing) throw new LinkPasswordValidationError('This bypass token already exists.');
+    const row = this.#em.create(LinkGateBypassToken, {
+      tokenHash,
+      tokenPrefix: token.slice(0, 6),
+      label: labelRaw.trim().slice(0, 255),
+      createdAt: new Date(),
+    });
+    await this.#em.persist(row).flush();
+    return token;
+  }
+
+  async deleteBypassToken(id: string): Promise<void> {
+    const row = await this.#em.findOne(LinkGateBypassToken, { id });
+    if (row) await this.#em.remove(row).flush();
   }
 
   async clearLinkLevelLock(shortCode: string): Promise<number> {
