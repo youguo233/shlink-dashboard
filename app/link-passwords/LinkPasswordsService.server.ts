@@ -89,6 +89,22 @@ export class LinkPasswordsService {
     return rules.map(toRuleView);
   }
 
+  async getRuleByShortCode(shortCode: string): Promise<LinkPasswordRuleView | null> {
+    const normalized = shortCode.trim().replace(/^\/+|\/+$/g, '');
+    if (!normalized) return null;
+    const rule = await this.#em.findOne(LinkPasswordRule, { shortCode: normalized });
+    return rule ? toRuleView(rule) : null;
+  }
+
+  async deleteRuleByShortCode(shortCode: string): Promise<void> {
+    const normalized = shortCode.trim().replace(/^\/+|\/+$/g, '');
+    if (!normalized) return;
+    const rule = await this.#em.findOne(LinkPasswordRule, { shortCode: normalized });
+    if (rule) {
+      await this.#em.remove(rule).flush();
+    }
+  }
+
   async listActiveLockouts(now: Date = new Date()): Promise<ActiveLockoutView[]> {
     const rows = await this.#em.find(
       LinkGateRiskState,

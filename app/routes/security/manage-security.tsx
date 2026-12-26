@@ -6,7 +6,7 @@ export const middleware = [authMiddleware, ensureAdminMiddleware];
 
 const TABS = [
   { to: '/manage-security/turnstile', label: 'Cloudflare Turnstile' },
-  { to: '/manage-security/link-passwords', label: 'Link Passwords & Risk Control' },
+  { to: '/manage-security/risk-control', label: 'Risk Control' },
 ];
 
 export default function ManageSecurity() {

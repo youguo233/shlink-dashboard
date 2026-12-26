@@ -20,6 +20,7 @@ export default [
   ...prefix('/server/:serverId/', [
     route('shlink-api/:method', './routes/shlink-api-rpc-proxy.ts'),
     route('tags/colors', './routes/save-tags-colors.ts'),
+    route('link-passwords', './routes/server-link-passwords.ts'),
     route('*', './routes/shlink-component-wrapper.tsx'),
   ]),
 
@@ -43,6 +44,7 @@ export default [
     'routes/security/manage-security.tsx',
     prefix('/manage-security', [
       route('turnstile', './routes/security/turnstile-settings.tsx'),
+      route('risk-control', './routes/security/risk-control.tsx'),
       route('link-passwords', './routes/security/link-passwords.tsx'),
     ]),
   ),
