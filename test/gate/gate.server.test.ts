@@ -416,3 +416,222 @@ describe('gate HTTP handler end-to-end', () => {
   });
 
 });
+
+
+describe('gate per-redirect-rule passwords', () => {
+  let upstreamServer: http.Server;
+  let gateServer: http.Server;
+  let gateUrl = '';
+
+  let rule1Hash = hashLinkPassword('pass-rule-1');
+  const rule2Hash = hashLinkPassword('pass-rule-2');
+  const linkDefaultHash = hashLinkPassword('pass-link-default');
+
+  const risk = new MemoryRiskStore({
+    perLinkMaxFails: 10,
+    perLinkWindowMs: 60_000,
+    globalIpMaxFails: 20,
+    globalIpWindowMs: 60_000,
+    lockDurationMs: 60_000,
+  });
+
+  const store: GateDataStore = {
+    async getActiveRule(shortCode) {
+      if (shortCode === 'multi-with-default') {
+        return {
+          shortCode: 'multi-with-default',
+          enabled: true,
+          passwordHash: linkDefaultHash,
+          mode: 'always',
+          conditionSource: 'none',
+          matchLogic: 'all',
+          conditions: [],
+          shlinkRulePriority: null,
+          hint: 'link-default-hint',
+        };
+      }
+      return null;
+    },
+    async getRedirectRulePasswords(shortCode) {
+      if (shortCode === 'multi-only-rules') {
+        return [
+          {
+            shortCode: 'multi-only-rules',
+            rulePriority: 1,
+            action: 'require_password',
+            passwordHash: rule1Hash,
+            hint: 'rule-1-hint',
+            enabled: true,
+          },
+          {
+            shortCode: 'multi-only-rules',
+            rulePriority: 2,
+            action: 'require_password',
+            passwordHash: rule2Hash,
+            hint: 'rule-2-hint',
+            enabled: true,
+          },
+        ];
+      }
+      if (shortCode === 'multi-with-default') {
+        return [
+          {
+            shortCode: 'multi-with-default',
+            rulePriority: 1,
+            action: 'require_password',
+            passwordHash: rule1Hash,
+            hint: 'rule-1-override',
+            enabled: true,
+          },
+          {
+            shortCode: 'multi-with-default',
+            rulePriority: 2,
+            action: 'bypass_link_password',
+            passwordHash: null,
+            hint: '',
+            enabled: true,
+          },
+        ];
+      }
+      return [];
+    },
+    async getTurnstileConfig() {
+      return { enabled: false, siteKey: '', secretKey: '' };
+    },
+    async getShlinkRedirectRules(shortCode) {
+      if (shortCode === 'multi-only-rules' || shortCode === 'multi-with-default') {
+        return [
+          {
+            priority: 1,
+            longUrl: 'https://example.com/r1',
+            conditions: [{ type: 'query-param', matchKey: 'v', matchValue: '1' }],
+          },
+          {
+            priority: 2,
+            longUrl: 'https://example.com/r2',
+            conditions: [{ type: 'query-param', matchKey: 'v', matchValue: '2' }],
+          },
+          {
+            priority: 3,
+            longUrl: 'https://example.com/r3',
+            conditions: [{ type: 'query-param', matchKey: 'v', matchValue: '3' }],
+          },
+        ];
+      }
+      return [];
+    },
+    checkLock: (ip, sc, now) => risk.checkLock(ip, sc, now),
+    recordFailure: (ip, sc, now) => risk.recordFailure(ip, sc, now),
+    clearLinkFailures: (ip, sc) => risk.clearLinkFailures(ip, sc),
+    unlockIp: (ip) => risk.unlockIp(ip),
+    async isRiskBypassed() { return false; },
+    async grantTempWhitelist() {},
+    async close() {},
+  };
+
+  beforeAll(async () => {
+    upstreamServer = http.createServer((_req, res) => {
+      res.writeHead(302, { Location: 'https://target.example.com/rule-dest' });
+      res.end();
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+    const upstreamAddr = upstreamServer.address();
+    const upstreamPort = typeof upstreamAddr === 'object' && upstreamAddr ? upstreamAddr.port : 0;
+
+    const handler = createGateHandler({
+      store,
+      upstreamUrl: `http://127.0.0.1:${upstreamPort}`,
+      challengeSecret: 'per-rule-secret',
+    });
+
+    gateServer = http.createServer((req, res) => {
+      handler(req, res);
+    });
+    await new Promise<void>((r) => gateServer.listen(0, '127.0.0.1', r));
+    const gateAddr = gateServer.address();
+    const gatePort = typeof gateAddr === 'object' && gateAddr ? gateAddr.port : 0;
+    gateUrl = `http://127.0.0.1:${gatePort}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((r) => gateServer.close(() => r()));
+    await new Promise<void>((r) => upstreamServer.close(() => r()));
+  });
+
+  it('enforces distinct passwords per rule and allows non-matching requests when no link default exists', async () => {
+    // Non-matching request -> passes without password
+    const noMatch = await fetch(`${gateUrl}/multi-only-rules?v=99`, { redirect: 'manual' });
+    expect(noMatch.status).toBe(302);
+    expect(noMatch.headers.get('cache-control')).toContain('no-store');
+
+    // Rule #3 has no per-rule password and no link default -> passes without password
+    const r3 = await fetch(`${gateUrl}/multi-only-rules?v=3`, { redirect: 'manual' });
+    expect(r3.status).toBe(302);
+
+    // Rule #1 requires pass-rule-1 (and rejects pass-rule-2)
+    const r1NoPwd = await fetch(`${gateUrl}/multi-only-rules?v=1`, {
+      headers: { Accept: 'text/html' },
+      redirect: 'manual',
+    });
+    expect(r1NoPwd.status).toBe(401);
+    expect(await r1NoPwd.text()).toContain('rule-1-hint');
+
+    const r1Wrong = await fetch(`${gateUrl}/multi-only-rules?v=1&pwd=pass-rule-2`, { redirect: 'manual' });
+    expect(r1Wrong.status).toBe(401);
+
+    const r1Ok = await fetch(`${gateUrl}/multi-only-rules?v=1&pwd=pass-rule-1`, { redirect: 'manual' });
+    expect(r1Ok.status).toBe(302);
+    const r1Cookie = (r1Ok.headers.get('set-cookie') ?? '').split(';')[0];
+    expect(r1Cookie.startsWith('shlink_gate_access=')).toBe(true);
+
+    // Rule #1 cookie unlocks Rule #1 repeat visit...
+    const r1Repeat = await fetch(`${gateUrl}/multi-only-rules?v=1`, {
+      headers: { Cookie: r1Cookie },
+      redirect: 'manual',
+    });
+    expect(r1Repeat.status).toBe(302);
+
+    // ...but does NOT unlock Rule #2!
+    const r2WithR1Cookie = await fetch(`${gateUrl}/multi-only-rules?v=2`, {
+      headers: { Accept: 'application/json', Cookie: r1Cookie },
+      redirect: 'manual',
+    });
+    expect(r2WithR1Cookie.status).toBe(401);
+
+    // Rule #2 accepts pass-rule-2
+    const r2Ok = await fetch(`${gateUrl}/multi-only-rules?v=2&pwd=pass-rule-2`, { redirect: 'manual' });
+    expect(r2Ok.status).toBe(302);
+
+    // Changing Rule #1 password invalidates Rule #1's cookie immediately
+    rule1Hash = hashLinkPassword('pass-rule-1-updated');
+    const r1AfterChange = await fetch(`${gateUrl}/multi-only-rules?v=1`, {
+      headers: { Accept: 'application/json', Cookie: r1Cookie },
+      redirect: 'manual',
+    });
+    expect(r1AfterChange.status).toBe(401);
+    rule1Hash = hashLinkPassword('pass-rule-1');
+  });
+
+  it('supports bypass_link_password and falls back to link default when no rule overrides', async () => {
+    // Rule #2 has bypass_link_password -> skips link default password
+    const bypass = await fetch(`${gateUrl}/multi-with-default?v=2`, { redirect: 'manual' });
+    expect(bypass.status).toBe(302);
+    expect(bypass.headers.get('cache-control')).toContain('no-store');
+    expect(bypass.headers.get('cache-control')).toContain('private');
+
+    // Rule #1 overrides link default with pass-rule-1
+    const r1WithDefault = await fetch(`${gateUrl}/multi-with-default?v=1&pwd=pass-link-default`, { redirect: 'manual' });
+    expect(r1WithDefault.status).toBe(401);
+    const r1WithOwn = await fetch(`${gateUrl}/multi-with-default?v=1&pwd=pass-rule-1`, { redirect: 'manual' });
+    expect(r1WithOwn.status).toBe(302);
+
+    // No rule matches -> falls back to link-level default password
+    const fallbackNoPwd = await fetch(`${gateUrl}/multi-with-default?v=99`, {
+      headers: { Accept: 'application/json' },
+      redirect: 'manual',
+    });
+    expect(fallbackNoPwd.status).toBe(401);
+    const fallbackOk = await fetch(`${gateUrl}/multi-with-default?v=99&pwd=pass-link-default`, { redirect: 'manual' });
+    expect(fallbackOk.status).toBe(302);
+  });
+});

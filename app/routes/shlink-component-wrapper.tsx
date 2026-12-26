@@ -7,11 +7,16 @@ import { ShlinkApiProxyClient } from '../api/ShlinkApiProxyClient.client';
 import { AuthHelper } from '../auth/auth-helper.server';
 import { ShlinkVersionsContainer } from '../common/ShlinkVersionsContainer';
 import { serverContainer } from '../container/container.server';
-import type { PendingCreatePasswordConfig } from '../link-passwords/LinkPasswordIntegrations';
+import type {
+  PendingCreatePasswordConfig,
+  RulePasswordDraft,
+} from '../link-passwords/LinkPasswordIntegrations';
 import {
   DEFAULT_PENDING_CONFIG,
+  fetchRedirectRulePasswords,
   LinkPasswordIntegrations,
   saveShortCodePassword,
+  syncRedirectRulePasswords,
 } from '../link-passwords/LinkPasswordIntegrations';
 import { SettingsService } from '../settings/SettingsService.server';
 import { TagsService } from '../tags/TagsService.server';
@@ -105,6 +110,73 @@ export default function ShlinkWebComponentContainer({ params, loaderData }: Rout
         }
       }
       return result;
+    };
+
+
+    // Hydrate per-redirect-rule passwords when loading redirect rules for a short URL,
+    // and sync per-rule passwords whenever the user clicks "Save rules".
+    const syncedRuleMeta = new WeakMap<object, { sourcePriority: number; hasExistingPassword: boolean }>();
+    const originalGetRedirectRules = apiClient.getShortUrlRedirectRules.bind(apiClient);
+    apiClient.getShortUrlRedirectRules = async (shortUrl) => {
+      const [result, rulePasswords] = await Promise.all([
+        originalGetRedirectRules(shortUrl),
+        fetchRedirectRulePasswords(serverId, shortUrl.shortCode).catch(() => []),
+      ]);
+      const pwdByPriority = new Map(rulePasswords.map((p) => [p.rulePriority, p]));
+      const hydratedRules = (result.redirectRules ?? []).map((rule) => {
+        const pw = pwdByPriority.get(rule.priority);
+        if (!pw || !pw.enabled) return rule;
+        const draft: RulePasswordDraft = {
+          action: pw.action,
+          hasExistingPassword: pw.hasPassword,
+          sourcePriority: pw.rulePriority,
+          password: '',
+          hint: pw.hint ?? '',
+        };
+        return Object.assign({}, rule, { __hiyygPwd: draft });
+      });
+      return { ...result, redirectRules: hydratedRules };
+    };
+
+    const originalSetRedirectRules = apiClient.setShortUrlRedirectRules.bind(apiClient);
+    apiClient.setShortUrlRedirectRules = async (shortUrl, data) => {
+      const rawRules = (data.redirectRules ?? []) as Array<
+        (typeof data.redirectRules)[number] & { __hiyygPwd?: RulePasswordDraft | null }
+      >;
+      const passwordItems = rawRules.flatMap((rule, idx) => {
+        const pwd = rule.__hiyygPwd;
+        if (!pwd) return [];
+        const tracked = syncedRuleMeta.get(rule);
+        return [
+          {
+            rulePriority: idx + 1,
+            action: pwd.action,
+            password: pwd.password,
+            keepExistingFromPriority: tracked?.sourcePriority ?? pwd.sourcePriority ?? null,
+            hint: pwd.hint ?? '',
+            enabled: true,
+          },
+        ];
+      });
+
+      const cleanRules = rawRules.map(({ __hiyygPwd: _ignored, ...rest }) => rest);
+      const saved = await originalSetRedirectRules(shortUrl, { ...data, redirectRules: cleanRules });
+      await syncRedirectRulePasswords(serverId, shortUrl.shortCode, passwordItems);
+
+      // Update tracked sourcePriority so consecutive saves without reload preserve hashes across reorders
+      rawRules.forEach((rule, idx) => {
+        const pwd = rule.__hiyygPwd;
+        if (!pwd) return;
+        const hasExistingPassword = pwd.action === 'require_password';
+        syncedRuleMeta.set(rule, { sourcePriority: idx + 1, hasExistingPassword });
+        if (Object.isExtensible(pwd) && !Object.isFrozen(pwd)) {
+          pwd.sourcePriority = idx + 1;
+          pwd.hasExistingPassword = hasExistingPassword;
+          pwd.password = '';
+        }
+      });
+
+      return saved;
     };
 
     Promise.all([

@@ -20,6 +20,15 @@ import {
   linkScopeKey,
 } from './risk.js';
 
+export type RedirectRulePasswordConfig = {
+  shortCode: string;
+  rulePriority: number;
+  action: 'require_password' | 'bypass_link_password';
+  passwordHash: string | null;
+  hint: string;
+  enabled: boolean;
+};
+
 export type TurnstileConfig = {
   enabled: boolean;
   siteKey: string;
@@ -28,6 +37,7 @@ export type TurnstileConfig = {
 
 export interface GateDataStore extends RiskStore {
   getActiveRule(shortCode: string): Promise<LinkPasswordRuleConfig | null>;
+  getRedirectRulePasswords?(shortCode: string): Promise<RedirectRulePasswordConfig[]>;
   getTurnstileConfig(): Promise<TurnstileConfig>;
   getShlinkRedirectRules(shortCode: string): Promise<ShlinkRuleLike[]>;
   /** True when this request may skip rate-limit blocking and failure accounting, but not password checks. */
@@ -166,6 +176,31 @@ export class PgGateDataStore implements GateDataStore {
       shlinkRulePriority: row.shlink_rule_priority === null ? null : Number(row.shlink_rule_priority),
       hint: row.hint || '',
     };
+  }
+
+  async getRedirectRulePasswords(shortCode: string): Promise<RedirectRulePasswordConfig[]> {
+    const res = await this.#pool.query<{
+      short_code: string;
+      rule_priority: number;
+      action: string;
+      password_hash: string | null;
+      hint: string | null;
+      enabled: boolean;
+    }>(
+      `SELECT short_code, rule_priority, action, password_hash, hint, enabled
+       FROM link_redirect_rule_passwords
+       WHERE short_code = $1 AND enabled = true
+       ORDER BY rule_priority ASC`,
+      [shortCode],
+    );
+    return res.rows.map((row) => ({
+      shortCode: row.short_code,
+      rulePriority: Number(row.rule_priority),
+      action: row.action === 'bypass_link_password' ? 'bypass_link_password' : 'require_password',
+      passwordHash: row.password_hash ?? null,
+      hint: row.hint ?? '',
+      enabled: Boolean(row.enabled),
+    }));
   }
 
   async getTurnstileConfig(): Promise<TurnstileConfig> {

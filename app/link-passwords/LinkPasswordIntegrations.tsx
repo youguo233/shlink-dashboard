@@ -15,7 +15,63 @@ import type {
   GateMode,
   MatchLogic,
 } from '../../gate/conditions';
-import type { LinkPasswordRuleView } from './LinkPasswordsService.server';
+import type {
+  LinkPasswordRuleView,
+  RedirectRulePasswordView,
+  SyncRedirectRulePasswordItem,
+} from './LinkPasswordsService.server';
+
+export type RulePasswordDraft = {
+  action: 'require_password' | 'bypass_link_password';
+  hasExistingPassword?: boolean;
+  sourcePriority?: number | null;
+  password?: string;
+  hint?: string;
+};
+
+type RulePasswordSlotElement = HTMLElement & {
+  __hiyygPwd?: RulePasswordDraft | null;
+  __hiyygSetPwd?: (next: RulePasswordDraft | null) => void;
+};
+
+export async function fetchRedirectRulePasswords(
+  serverId: string,
+  shortCode: string,
+): Promise<RedirectRulePasswordView[]> {
+  const res = await fetch(
+    `/server/${encodeURIComponent(serverId)}/link-passwords?shortCode=${encodeURIComponent(shortCode)}`,
+    { credentials: 'same-origin' },
+  );
+  if (!res.ok) return [];
+  const data = (await res.json()) as { redirectRulePasswords?: RedirectRulePasswordView[] };
+  return Array.isArray(data.redirectRulePasswords) ? data.redirectRulePasswords : [];
+}
+
+export async function syncRedirectRulePasswords(
+  serverId: string,
+  shortCode: string,
+  rules: SyncRedirectRulePasswordItem[],
+): Promise<RedirectRulePasswordView[]> {
+  const res = await fetch(`/server/${encodeURIComponent(serverId)}/link-passwords`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      intent: 'sync-redirect-rule-passwords',
+      shortCode,
+      rules,
+    }),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    redirectRulePasswords?: RedirectRulePasswordView[];
+    error?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || 'Failed to save redirect rule passwords.');
+  }
+  return Array.isArray(data.redirectRulePasswords) ? data.redirectRulePasswords : [];
+}
 
 export type RedirectRuleSummary = {
   priority: number;
@@ -559,6 +615,119 @@ const CreateShortUrlPasswordCard: FC<{
   );
 };
 
+
+const RedirectRulePasswordSection: FC<{
+  slot: RulePasswordSlotElement;
+}> = ({ slot }) => {
+  const [draft, setDraft] = useState<RulePasswordDraft | null>(() => slot.__hiyygPwd ?? null);
+
+  useEffect(() => {
+    const syncFromSlot = () => {
+      setDraft(slot.__hiyygPwd ?? null);
+    };
+    syncFromSlot();
+    slot.addEventListener('hiyyg-rule-pwd-slot-update', syncFromSlot);
+    return () => slot.removeEventListener('hiyyg-rule-pwd-slot-update', syncFromSlot);
+  }, [slot]);
+
+  const commit = (next: RulePasswordDraft | null) => {
+    setDraft(next);
+    slot.__hiyygSetPwd?.(next);
+  };
+
+  const selectedMode: 'inherit' | 'require_password' | 'bypass_link_password' = draft?.action ?? 'inherit';
+  const needsPassword =
+    selectedMode === 'require_password' && !draft?.hasExistingPassword && !(draft?.password ?? '').trim();
+
+  return (
+    <div className="flex flex-col gap-y-3">
+      <div className="flex flex-col gap-0.5">
+        <div className="text-sm font-semibold">Rule password (optional)</div>
+        <p className="text-xs opacity-75 m-0">
+          Set a password specifically for visitors matching this redirect rule, or bypass the whole-link password.
+        </p>
+      </div>
+
+      <label className="flex flex-col gap-1 text-sm">
+        <span className="font-medium">Password behavior for this rule</span>
+        <select
+          value={selectedMode}
+          onChange={(e) => {
+            const val = e.target.value as 'inherit' | 'require_password' | 'bypass_link_password';
+            if (val === 'inherit') {
+              commit(null);
+            } else if (val === 'bypass_link_password') {
+              commit({
+                action: 'bypass_link_password',
+                sourcePriority: draft?.sourcePriority ?? null,
+              });
+            } else {
+              commit({
+                action: 'require_password',
+                hasExistingPassword: draft?.hasExistingPassword ?? false,
+                sourcePriority: draft?.sourcePriority ?? null,
+                password: draft?.password ?? '',
+                hint: draft?.hint ?? '',
+              });
+            }
+          }}
+          className="h-10 rounded-md border border-lm-input-border dark:border-dm-input-border bg-lm-primary dark:bg-dm-primary text-lm-input-text dark:text-dm-input-text [&>option]:bg-lm-primary [&>option]:text-lm-input-text dark:[&>option]:bg-dm-primary dark:[&>option]:text-dm-input-text px-3 text-sm"
+        >
+          <option value="inherit">None (follow link default)</option>
+          <option value="require_password">Require password for this rule</option>
+          <option value="bypass_link_password">Bypass link password for this rule</option>
+        </select>
+      </label>
+
+      {selectedMode === 'require_password' && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <LabelledRevealablePasswordInput
+            label={draft?.hasExistingPassword ? 'New password (leave blank to keep current)' : 'Password'}
+            value={draft?.password ?? ''}
+            onChange={(e) =>
+              commit({
+                action: 'require_password',
+                hasExistingPassword: draft?.hasExistingPassword ?? false,
+                sourcePriority: draft?.sourcePriority ?? null,
+                password: e.target.value,
+                hint: draft?.hint ?? '',
+              })
+            }
+            placeholder={draft?.hasExistingPassword ? 'Leave blank to keep existing password' : 'Enter password for this rule'}
+            autoComplete="new-password"
+          />
+          <LabelledInput
+            label="Optional hint (shown on password page)"
+            value={draft?.hint ?? ''}
+            onChange={(e) =>
+              commit({
+                action: 'require_password',
+                hasExistingPassword: draft?.hasExistingPassword ?? false,
+                sourcePriority: draft?.sourcePriority ?? null,
+                password: draft?.password ?? '',
+                hint: e.target.value,
+              })
+            }
+            placeholder="e.g. 内部资料访问密码"
+          />
+        </div>
+      )}
+
+      {needsPassword && (
+        <p className="text-xs text-amber-700 dark:text-amber-400 m-0">
+          Enter a password for this rule before clicking Confirm.
+        </p>
+      )}
+
+      {selectedMode === 'bypass_link_password' && (
+        <p className="text-xs opacity-75 m-0">
+          Visitors matching this rule will skip any whole-link password protection and redirect directly.
+        </p>
+      )}
+    </div>
+  );
+};
+
 /**
  * Orchestrates all 3 native UI integrations inside ShlinkWebComponentContainer:
  * - Place A: Create short URL page
@@ -583,8 +752,7 @@ export const LinkPasswordIntegrations: FC<{
   const [modalShortCode, setModalShortCode] = useState<string | null>(null);
   const [protectedCodes, setProtectedCodes] = useState<Set<string>>(() => new Set());
   const [createPortalHost, setCreatePortalHost] = useState<HTMLElement | null>(null);
-  const [redirectRulesPortalHost, setRedirectRulesPortalHost] = useState<HTMLElement | null>(null);
-  const [redirectModalPortalHost, setRedirectModalPortalHost] = useState<HTMLElement | null>(null);
+  const [redirectRulePwdSlot, setRedirectRulePwdSlot] = useState<RulePasswordSlotElement | null>(null);
 
   const isCreatePage = pathname.endsWith('/create-short-url');
   const isOverviewPage = pathname.endsWith('/overview');
@@ -605,15 +773,10 @@ export const LinkPasswordIntegrations: FC<{
     refreshProtectedCodes();
   }, [refreshProtectedCodes, pathname]);
 
-  // Place A & C (page-level portals): keep password cards inside Shlink's content column.
-  // There is no <main>; the padded column is `.container.mx-auto`. Appending to the outer
-  // wrapper puts the card under the fixed sidebar and below Save.
+  // Place A (create-short-url & overview inline advanced form): keep password card inside the form right above Save.
   useEffect(() => {
     const root = containerRef.current;
     if (!root) return;
-
-    const contentColumn = (): HTMLElement =>
-      (root.querySelector('.container.mx-auto') as HTMLElement | null) ?? root;
 
     const findAdvancedCreateForm = (): HTMLFormElement | null => {
       const forms = Array.from(root.querySelectorAll<HTMLFormElement>('form[name="shortUrlForm"]'));
@@ -648,34 +811,16 @@ export const LinkPasswordIntegrations: FC<{
       return host;
     };
 
-    const placeRedirectRulesHost = (): HTMLElement | null => {
-      const existing = root.querySelector(`[${INJECTED_PORTAL_ATTR}="redirect-rules"]`) as HTMLElement | null;
-      if (!redirectRulesShortCode) {
-        existing?.remove();
-        return null;
-      }
-      const column = contentColumn();
-      const host = existing ?? document.createElement('div');
-      host.setAttribute(INJECTED_PORTAL_ATTR, 'redirect-rules');
-      host.className = 'mt-4 w-full';
-      if (host.parentElement !== column) {
-        column.appendChild(host);
-      }
-      return host;
-    };
-
     const syncHosts = () => {
       const createHost = placeCreateHost();
       setCreatePortalHost((prev) => (prev === createHost ? prev : createHost));
-      const redirectHost = placeRedirectRulesHost();
-      setRedirectRulesPortalHost((prev) => (prev === redirectHost ? prev : redirectHost));
     };
 
     syncHosts();
     const observer = new MutationObserver(syncHosts);
     observer.observe(root, { childList: true, subtree: true });
     return () => observer.disconnect();
-  }, [containerRef, isCreatePage, isOverviewPage, redirectRulesShortCode]);
+  }, [containerRef, isCreatePage, isOverviewPage]);
 
   // Place B (dropdown menu item) & Place C (Redirect rule modal body portal)
   useEffect(() => {
@@ -715,32 +860,12 @@ export const LinkPasswordIntegrations: FC<{
         link.insertAdjacentElement('afterend', btn);
       }
 
-      // Place C (modal): Detect open "Redirect rule" modal on the redirect-rules page
+      // Place C (modal): Detect open "Redirect rule" modal slot for per-rule password settings
       if (redirectRulesShortCode) {
-        let foundModalHost: HTMLElement | null = null;
-        const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"], dialog[open]');
-        for (const dlg of dialogs) {
-          const heading = dlg.querySelector('h1, h2, h3, h4, header');
-          if (!heading || !heading.textContent?.includes('Redirect rule')) continue;
-          // Find the modal body container (element containing "Conditions:")
-          const condLabel = Array.from(dlg.querySelectorAll('b, strong')).find((el) =>
-            el.textContent?.includes('Conditions:'),
-          );
-          const bodyContainer = condLabel?.parentElement?.parentElement;
-          if (!bodyContainer) continue;
-          let host = bodyContainer.querySelector(`[${INJECTED_PORTAL_ATTR}="redirect-rule-modal"]`) as HTMLElement | null;
-          if (!host) {
-            host = document.createElement('div');
-            host.setAttribute(INJECTED_PORTAL_ATTR, 'redirect-rule-modal');
-            host.className = 'mt-5 pt-4 border-t border-lm-border dark:border-dm-border';
-            bodyContainer.appendChild(host);
-          }
-          foundModalHost = host;
-          break;
-        }
-        setRedirectModalPortalHost(foundModalHost);
+        const slot = document.querySelector<RulePasswordSlotElement>('[data-hiyyg-rule-pwd-slot="true"]');
+        setRedirectRulePwdSlot((prev) => (prev === slot ? prev : slot));
       } else {
-        setRedirectModalPortalHost(null);
+        setRedirectRulePwdSlot(null);
       }
     };
 
@@ -764,46 +889,10 @@ export const LinkPasswordIntegrations: FC<{
           createPortalHost,
         )}
 
-      {/* Place C (page): Manage redirect rules page */}
+      {/* Place C (modal): Inside Redirect rule modal — per-rule password config */}
       {redirectRulesShortCode &&
-        redirectRulesPortalHost &&
-        createPortal(
-          <SimpleCard
-            title={`Password protection for /${redirectRulesShortCode}`}
-            bodyClassName="flex flex-col gap-y-3"
-          >
-            <p className="text-sm opacity-80">
-              Require or bypass a password when this short link&apos;s redirect rules match, or protect every visit.
-            </p>
-            <ShortCodePasswordEditor
-              serverId={serverId}
-              shortCode={redirectRulesShortCode}
-              defaultPreferShlinkRule
-              onSaved={() => refreshProtectedCodes()}
-            />
-          </SimpleCard>,
-          redirectRulesPortalHost,
-        )}
-
-      {/* Place C (modal): Inside Redirect rule modal */}
-      {redirectRulesShortCode &&
-        redirectModalPortalHost &&
-        createPortal(
-          <div className="flex flex-col gap-y-2">
-            <div className="text-sm font-semibold">Password protection for /{redirectRulesShortCode}</div>
-            <p className="text-xs opacity-75">
-              Optionally pair a password with this redirect rule (require or bypass password when this rule matches).
-            </p>
-            <ShortCodePasswordEditor
-              serverId={serverId}
-              shortCode={redirectRulesShortCode}
-              defaultPreferShlinkRule
-              compact
-              onSaved={() => refreshProtectedCodes()}
-            />
-          </div>,
-          redirectModalPortalHost,
-        )}
+        redirectRulePwdSlot &&
+        createPortal(<RedirectRulePasswordSection slot={redirectRulePwdSlot} />, redirectRulePwdSlot)}
 
       {/* Place B: Modal opened from Short URL "..." dropdown menu */}
       {modalShortCode && (

@@ -288,6 +288,20 @@ export function evaluateConditions(
   return conditions.every((c) => evaluateCondition(c, ctx));
 }
 
+export function findMatchingShlinkRule(
+  shlinkRules: ShlinkRuleLike[],
+  ctx: RequestEvalContext,
+): ShlinkRuleLike | null {
+  if (shlinkRules.length === 0) return null;
+  const sorted = [...shlinkRules].sort((a, b) => a.priority - b.priority);
+  for (const rule of sorted) {
+    if (evaluateConditions(rule.conditions, 'all', ctx)) {
+      return rule;
+    }
+  }
+  return null;
+}
+
 export function evaluateShlinkRules(
   shlinkRules: ShlinkRuleLike[],
   targetPriority: number | null,

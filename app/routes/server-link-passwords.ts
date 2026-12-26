@@ -4,6 +4,7 @@ import type { ConditionSource, GateCondition, GateMode, MatchLogic } from '../..
 import type { ApiClientBuilder } from '../api/apiClientBuilder.server';
 import { AuthHelper } from '../auth/auth-helper.server';
 import { serverContainer } from '../container/container.server';
+import type { SyncRedirectRulePasswordItem } from '../link-passwords/LinkPasswordsService.server';
 import {
   LinkPasswordsService,
   LinkPasswordValidationError,
@@ -67,7 +68,12 @@ export async function loader(
 
   const shortCode = url.searchParams.get('shortCode')?.trim();
   if (shortCode) {
-    const rule = await linkPasswordsService.getRuleByShortCode(shortCode);
+    const [rule, redirectRulePasswords] = await Promise.all([
+      linkPasswordsService.getRuleByShortCode(shortCode),
+      typeof linkPasswordsService.listRedirectRulePasswords === 'function'
+        ? linkPasswordsService.listRedirectRulePasswords(shortCode)
+        : Promise.resolve([]),
+    ]);
     const redirectRules: ServerRedirectRuleSummary[] = [];
     try {
       const client = apiClientBuilder(auth.server);
@@ -87,7 +93,7 @@ export async function loader(
     } catch {
       // Short URL might not exist yet or have no redirect rules
     }
-    return Response.json({ rule, redirectRules });
+    return Response.json({ rule, redirectRules, redirectRulePasswords });
   }
 
   const rules = await linkPasswordsService.listRules();
@@ -141,6 +147,13 @@ export async function action(
       const enabled = Boolean(body.enabled);
       await linkPasswordsService.toggleRule(id, enabled);
       return Response.json({ ok: true });
+    }
+
+    if (intent === 'sync-redirect-rule-passwords') {
+      const shortCode = String(body.shortCode ?? '');
+      const rules = Array.isArray(body.rules) ? (body.rules as SyncRedirectRulePasswordItem[]) : [];
+      const redirectRulePasswords = await linkPasswordsService.syncRedirectRulePasswords(shortCode, rules);
+      return Response.json({ ok: true, redirectRulePasswords });
     }
 
     if (intent === 'delete') {

@@ -7,6 +7,25 @@ import { hashLinkPassword } from '../../gate/password';
 import { LinkGateBypassToken, LinkGateIpWhitelist } from '../entities/LinkGateWhitelist';
 import { LinkGateRiskState } from '../entities/LinkGateRiskState';
 import { LinkPasswordRule } from '../entities/LinkPasswordRule';
+import type { RedirectRulePasswordAction } from '../entities/LinkRedirectRulePassword';
+import { LinkRedirectRulePassword } from '../entities/LinkRedirectRulePassword';
+
+export type RedirectRulePasswordView = {
+  rulePriority: number;
+  action: RedirectRulePasswordAction;
+  hasPassword: boolean;
+  hint: string;
+  enabled: boolean;
+};
+
+export type SyncRedirectRulePasswordItem = {
+  rulePriority: number;
+  action: RedirectRulePasswordAction;
+  password?: string;
+  keepExistingFromPriority?: number | null;
+  hint?: string;
+  enabled?: boolean;
+};
 
 export type LinkPasswordRuleView = {
   id: string;
@@ -306,5 +325,129 @@ export class LinkPasswordsService {
     const code = shortCode.trim();
     if (!code) return 0;
     return this.#em.nativeDelete(LinkGateRiskState, { clientIp: '__all__', shortCode: code });
+  }
+
+  async listRedirectRulePasswords(shortCode: string): Promise<RedirectRulePasswordView[]> {
+    const normalized = shortCode.trim().replace(/^\/+|\/+$/g, '');
+    if (!normalized) return [];
+    const rows = await this.#em.find(
+      LinkRedirectRulePassword,
+      { shortCode: normalized },
+      { orderBy: { rulePriority: 'ASC' } },
+    );
+    return rows.map((row) => ({
+      rulePriority: row.rulePriority,
+      action: row.action,
+      hasPassword: Boolean(row.passwordHash),
+      hint: row.hint ?? '',
+      enabled: row.enabled,
+    }));
+  }
+
+  async syncRedirectRulePasswords(
+    shortCodeRaw: string,
+    items: SyncRedirectRulePasswordItem[],
+  ): Promise<RedirectRulePasswordView[]> {
+    const shortCode = shortCodeRaw.trim().replace(/^\/+|\/+$/g, '');
+    if (!shortCode || shortCode.includes('/')) {
+      throw new LinkPasswordValidationError('Invalid short code.');
+    }
+
+    const existingRows = await this.#em.find(LinkRedirectRulePassword, { shortCode });
+    const existingByPriority = new Map<number, LinkRedirectRulePassword>();
+    for (const row of existingRows) {
+      existingByPriority.set(row.rulePriority, row);
+    }
+
+    const seenPriorities = new Set<number>();
+    const resolved: Array<{
+      rulePriority: number;
+      action: RedirectRulePasswordAction;
+      passwordHash: string | null;
+      hint: string | null;
+      enabled: boolean;
+    }> = [];
+
+    for (const item of items) {
+      const priority = Number(item.rulePriority);
+      if (!Number.isInteger(priority) || priority < 1) {
+        throw new LinkPasswordValidationError('Rule priority must be a positive integer.');
+      }
+      if (seenPriorities.has(priority)) {
+        throw new LinkPasswordValidationError(`Duplicate rule priority: ${priority}.`);
+      }
+      seenPriorities.add(priority);
+
+      const action = item.action;
+      if (action !== 'require_password' && action !== 'bypass_link_password') {
+        throw new LinkPasswordValidationError(`Invalid rule password action: ${String(action)}.`);
+      }
+
+      const enabled = item.enabled !== false;
+      const hint = (item.hint ?? '').trim().slice(0, 255) || null;
+
+      let passwordHash: string | null = null;
+      if (action === 'require_password') {
+        const rawPwd = typeof item.password === 'string' ? item.password : '';
+        if (rawPwd.trim()) {
+          passwordHash = hashLinkPassword(rawPwd);
+        } else {
+          const sourcePriority =
+            typeof item.keepExistingFromPriority === 'number' && Number.isInteger(item.keepExistingFromPriority)
+              ? item.keepExistingFromPriority
+              : priority;
+          const prev = existingByPriority.get(sourcePriority);
+          if (!prev?.passwordHash) {
+            throw new LinkPasswordValidationError(`Rule #${priority} requires a password.`);
+          }
+          passwordHash = prev.passwordHash;
+        }
+      }
+
+      resolved.push({
+        rulePriority: priority,
+        action,
+        passwordHash,
+        hint: action === 'require_password' ? hint : null,
+        enabled,
+      });
+    }
+
+    resolved.sort((a, b) => a.rulePriority - b.rulePriority);
+
+    if (existingRows.length > 0) {
+      for (const row of existingRows) {
+        this.#em.remove(row);
+      }
+      await this.#em.flush();
+    }
+
+    const now = new Date();
+    const createdRows: LinkRedirectRulePassword[] = [];
+    for (const entry of resolved) {
+      const created = this.#em.create(LinkRedirectRulePassword, {
+        shortCode,
+        rulePriority: entry.rulePriority,
+        action: entry.action,
+        passwordHash: entry.passwordHash,
+        hint: entry.hint,
+        enabled: entry.enabled,
+        updatedAt: now,
+      });
+      this.#em.persist(created);
+      createdRows.push(created);
+    }
+
+    if (createdRows.length > 0) {
+      await this.#em.flush();
+    }
+
+    return createdRows.map((row) => ({
+      rulePriority: row.rulePriority,
+      action: row.action,
+      hasPassword: Boolean(row.passwordHash),
+      hint: row.hint ?? '',
+      enabled: row.enabled,
+    }));
   }
 }

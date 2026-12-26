@@ -1,7 +1,7 @@
 import { createHash, randomInt } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import http from 'node:http';
-import { normalizeClientIp, shouldRequirePassword } from './conditions.js';
+import { findMatchingShlinkRule, normalizeClientIp, shouldRequirePassword } from './conditions.js';
 import type { GateDataStore } from './db.js';
 import { PgGateDataStore } from './db.js';
 import type { GeoLookupResult } from './mmdb.js';
@@ -66,12 +66,16 @@ function accessCookiePath(shortCode: string): string {
   return `/${encodeURIComponent(shortCode)}`;
 }
 
-function buildAccessCookie(shortCode: string, passwordHash: string, secret: string, now = Date.now()): string {
+export function rulePasswordCookieFingerprint(rulePriority: number, passwordHash: string): string {
+  return `rule:${rulePriority}:${passwordFingerprint(passwordHash)}`;
+}
+
+function buildAccessCookie(shortCode: string, cookieFingerprint: string, secret: string, now = Date.now()): string {
   const ttl = accessTtlSeconds();
   const token = signChallengeToken(
     JSON.stringify({
       shortCode,
-      fp: passwordFingerprint(passwordHash),
+      fp: cookieFingerprint,
       exp: now + ttl * 1000,
     }),
     secret,
@@ -83,7 +87,7 @@ export function hasValidAccessCookie(
   req: IncomingMessage,
   secret: string,
   shortCode: string,
-  passwordHash: string,
+  cookieFingerprint: string,
   now = Date.now(),
 ): boolean {
   const raw = parseCookies(typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined)[ACCESS_COOKIE];
@@ -93,7 +97,7 @@ export function hasValidAccessCookie(
   try {
     const parsed = JSON.parse(payload) as { shortCode?: unknown; fp?: unknown; exp?: unknown };
     if (parsed.shortCode !== shortCode) return false;
-    if (parsed.fp !== passwordFingerprint(passwordHash)) return false;
+    if (parsed.fp !== cookieFingerprint) return false;
     if (typeof parsed.exp !== 'number' || parsed.exp <= now) return false;
     return true;
   } catch {
@@ -483,9 +487,12 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
       return;
     }
 
-    // 4. Lookup active password rule
-    const rule = await deps.store.getActiveRule(shortCode);
-    if (!rule) {
+    // 4. Lookup active link-level password rule and per-redirect-rule password overrides
+    const [rule, redirectRulePasswords] = await Promise.all([
+      deps.store.getActiveRule(shortCode),
+      deps.store.getRedirectRulePasswords ? deps.store.getRedirectRulePasswords(shortCode) : Promise.resolve([]),
+    ]);
+    if (!rule && redirectRulePasswords.length === 0) {
       await proxyToShlink(req, res, deps.upstreamUrl, {
         targetPathAndQuery: req.url || '/',
         clientIp,
@@ -493,35 +500,61 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
       return;
     }
 
-    // 5. Evaluate conditional rule (strip pwd from searchParams during evaluation)
+    // 5. Evaluate per-redirect-rule passwords first, then fall back to link-level rule
     const cleanParams = new URLSearchParams(urlObj.searchParams);
     cleanParams.delete('pwd');
-    const shlinkRules =
-      rule.mode !== 'always' && rule.conditionSource === 'shlink_rule'
-        ? await deps.store.getShlinkRedirectRules(shortCode)
-        : [];
+    const evalCtx = {
+      clientIp,
+      userAgent: (req.headers['user-agent'] ?? '').toString(),
+      acceptLanguage: (req.headers['accept-language'] ?? '').toString(),
+      searchParams: cleanParams,
+      geoLookup: deps.geoLookup,
+    };
 
-    const required = shouldRequirePassword(
-      rule,
-      {
-        clientIp,
-        userAgent: (req.headers['user-agent'] ?? '').toString(),
-        acceptLanguage: (req.headers['accept-language'] ?? '').toString(),
-        searchParams: cleanParams,
-        geoLookup: deps.geoLookup,
-      },
-      shlinkRules,
-    );
-
+    const needsShlinkRules =
+      redirectRulePasswords.length > 0 || (rule !== null && rule.mode !== 'always' && rule.conditionSource === 'shlink_rule');
+    const shlinkRules = needsShlinkRules ? await deps.store.getShlinkRedirectRules(shortCode) : [];
     const cleanTargetPath = stripPwdFromPath(urlObj);
 
-    if (!required) {
-      await proxyToShlink(req, res, deps.upstreamUrl, {
-        targetPathAndQuery: cleanTargetPath,
-        noStore: true,
-        clientIp,
-      });
-      return;
+    let activePasswordHash: string | null = null;
+    let activeHint = '';
+    let activeCookieFp = '';
+
+    const matchedShlinkRule =
+      redirectRulePasswords.length > 0 ? findMatchingShlinkRule(shlinkRules, evalCtx) : null;
+    const matchedRulePwd = matchedShlinkRule
+      ? redirectRulePasswords.find((p) => p.enabled && p.rulePriority === matchedShlinkRule.priority)
+      : undefined;
+
+    if (matchedRulePwd) {
+      if (matchedRulePwd.action === 'bypass_link_password') {
+        await proxyToShlink(req, res, deps.upstreamUrl, {
+          targetPathAndQuery: cleanTargetPath,
+          noStore: true,
+          clientIp,
+        });
+        return;
+      }
+      if (matchedRulePwd.action === 'require_password' && matchedRulePwd.passwordHash) {
+        activePasswordHash = matchedRulePwd.passwordHash;
+        activeHint = matchedRulePwd.hint;
+        activeCookieFp = rulePasswordCookieFingerprint(matchedRulePwd.rulePriority, matchedRulePwd.passwordHash);
+      }
+    }
+
+    if (!activePasswordHash) {
+      const required = rule ? shouldRequirePassword(rule, evalCtx, shlinkRules) : false;
+      if (!required || !rule) {
+        await proxyToShlink(req, res, deps.upstreamUrl, {
+          targetPathAndQuery: cleanTargetPath,
+          noStore: true,
+          clientIp,
+        });
+        return;
+      }
+      activePasswordHash = rule.passwordHash;
+      activeHint = rule.hint;
+      activeCookieFp = passwordFingerprint(rule.passwordHash);
     }
 
     // 6. Anti-brute-force lockout check
@@ -611,7 +644,7 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
     }
 
     const providedPwd = headerPwd ?? queryPwd ?? formPwd;
-    const accessGranted = hasValidAccessCookie(req, deps.challengeSecret, shortCode, rule.passwordHash);
+    const accessGranted = hasValidAccessCookie(req, deps.challengeSecret, shortCode, activeCookieFp);
 
     if ((providedPwd === null || providedPwd === undefined || providedPwd === '') && accessGranted) {
       await proxyToShlink(req, res, deps.upstreamUrl, {
@@ -630,7 +663,7 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
           401,
           renderPasswordPage({
             shortCode,
-            hint: rule.hint,
+            hint: activeHint,
             actionUrl: cleanTargetPath,
           }),
         );
@@ -648,7 +681,7 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
     }
 
     // 8. Verify password
-    const valid = verifyLinkPassword(providedPwd, rule.passwordHash);
+    const valid = verifyLinkPassword(providedPwd, activePasswordHash);
     if (valid) {
       await deps.store.clearLinkFailures(clientIp, shortCode);
       await proxyToShlink(req, res, deps.upstreamUrl, {
@@ -656,7 +689,7 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
         forceGet: req.method === 'POST',
         noStore: true,
         clientIp,
-        setCookie: buildAccessCookie(shortCode, rule.passwordHash, deps.challengeSecret),
+        setCookie: buildAccessCookie(shortCode, activeCookieFp, deps.challengeSecret),
       });
       return;
     }
@@ -669,7 +702,7 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
           401,
           renderPasswordPage({
             shortCode,
-            hint: rule.hint,
+            hint: activeHint,
             error: '密码错误，请重试。',
             actionUrl: cleanTargetPath,
           }),
@@ -733,7 +766,7 @@ export function createGateHandler(deps: GateHandlerDeps): (req: IncomingMessage,
         401,
         renderPasswordPage({
           shortCode,
-          hint: rule.hint,
+          hint: activeHint,
           error: '密码错误，请重试。',
           remainingAttempts: failRes.remainingAttempts,
           actionUrl: cleanTargetPath,
